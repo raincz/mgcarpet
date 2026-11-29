@@ -343,8 +343,21 @@ fn flight_tier_golden_state_hashes() {
     const ENHANCED: [u64; 4] = [
         0x137e22e1378e0059, // post-init
         0xde98342437355850, // A
-        0xfe33e52b93fbf054, // B
-        0x29d824e4dd882961, // C
+        // B re-pinned 2026-11-29 for THE BANK KNEE (strafe under
+        // Accelerate): every enhanced bank now passes `0.6·tanh(x/0.6)`,
+        // so B's cruise turn banks 0.253 rad where the hard-clamped
+        // linear law gave 0.270 — `flyer.roll` alone, camera-only. B is
+        // unboosted, so the new drift term is silent (plan speed ≤ √2 ×
+        // cruise, below its 1.45× fade-in); A/C/post-init hold.
+        // B and C re-pinned the same day for THE BANK LAG (`BANK_TAU`
+        // 0.1 s, a first-order lag on the published roll): B's turn
+        // is still easing into its lean, C's coast still easing out of
+        // it — `flyer.roll` alone again; A and post-init hold.
+        // B again (same day) for THE PLAIN STRAFE LEAN: B holds a strafe
+        // through its turn, which now leans ~0.12 rad its way (the strafe
+        // intent, `STRAFE_BANK_PER_SPEED`). Roll only; C has no strafe.
+        0x45975bdfd46a07f0, // B
+        0x70f23c753d777336, // C
     ];
     assert_eq!(
         (faithful, enhanced),

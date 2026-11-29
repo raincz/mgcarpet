@@ -264,18 +264,22 @@ impl ChaseCam {
 
 /// The enhanced mover's bank, re-derived from two consecutive tick
 /// poses `(x, z, yaw)`: the yaw step gives the turn rate, the plan
-/// step projected on the heading gives the signed forward speed, and
-/// the sim's own law (`mgc_sim::enhanced_bank`) turns them into a
-/// roll. A recorded take carries no velocity, so this is the only
-/// honest source.
+/// step projected on the heading and on its right vector gives the
+/// signed forward and lateral speeds, and the sim's own law
+/// (`mgc_sim::enhanced_bank_drift` — its drift term only wakes at
+/// boosted speeds) turns them into a roll. A recorded take carries no
+/// velocity, so this is the only honest source.
 pub fn motion_bank(prev: (f32, f32, f32), cur: (f32, f32, f32), tick_dt: f32) -> f32 {
     let (px, pz, pyaw) = prev;
     let (cx, cz, cyaw) = cur;
     let turn_rate = wrap_angle(cyaw - pyaw) / tick_dt;
     let (sy, cy) = cyaw.sin_cos();
     // Heading in the plan: (sin yaw, -cos yaw), the renderer's frame.
-    let fwd_speed = (wrap_delta(cx - px) * sy - wrap_delta(cz - pz) * cy) / tick_dt;
-    mgc_sim::enhanced_bank(turn_rate, fwd_speed)
+    let (dx, dz) = (wrap_delta(cx - px), wrap_delta(cz - pz));
+    let fwd_speed = (dx * sy - dz * cy) / tick_dt;
+    // Right of the heading: (cos yaw, sin yaw).
+    let lat_speed = (dx * cy + dz * sy) / tick_dt;
+    mgc_sim::enhanced_bank_drift(turn_rate, fwd_speed, lat_speed)
 }
 
 /// The filmed MC2 exit's float-out: the view `k` (0..1, clamped) of
@@ -604,8 +608,10 @@ mod tests {
     }
 
     /// The bank law off recorded motion: a right turn at forward
-    /// speed banks right (positive), a left turn left, and a turn in
-    /// place banks nothing.
+    /// speed banks right (positive), a left turn left, a turn in place
+    /// banks nothing, and a sideways slide leans toward it. (Recorded
+    /// takes carry poses only, so the chase view reads the MEASURED
+    /// slide where the live movers read the strafe intent.)
     #[test]
     fn motion_bank_follows_the_enhanced_law() {
         let dt = 1.0 / 24.0;
@@ -616,9 +622,13 @@ mod tests {
         assert!(right > 0.05, "right turn banked {right}");
         assert!((left + right).abs() < 1e-6, "left {left} vs right {right}");
         assert_eq!(still, 0.0, "a turn in place banks nothing");
-        // The seam: a step across x = 0 is one tile, not 255.
+        // A sideways slide leans toward it (the plain strafe lean):
+        // heading 0, a step toward -x is a LEFT slide.
+        let slide = motion_bank((1.2, 128.0, 0.0), (0.9, 128.0, 0.0), dt);
+        assert!(slide < -0.05, "a left slide leans left: {slide}");
+        // The seam: the same step across x = 0 is 0.3 tiles, not 255.7.
         let seam = motion_bank((0.2, 128.0, 0.0), (255.9, 128.0, 0.0), dt);
-        assert_eq!(seam, 0.0);
+        assert!((seam - slide).abs() < 1e-4, "seam {seam} vs {slide}");
     }
 
     /// The filmed exit's float-out starts ON the eye, ends ON the

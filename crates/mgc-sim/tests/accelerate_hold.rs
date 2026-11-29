@@ -270,3 +270,115 @@ fn enhanced_accelerate_does_not_survive_death_or_respawn() {
         speed(&sim)
     );
 }
+
+/// One enhanced-controls run on the flat world: `ticks` of
+/// cast-and-hold Accelerate (MC1, held factor 3) with `strafe` held from
+/// the start. Returns the flyer at the end and the heading it began on.
+fn boosted_run(strafe: f32, ticks: usize) -> (mgc_sim::Flyer, f32) {
+    let mut sim = Simulation::with_world(flat_world());
+    sim.thrust_model[Hx::FIRST] = ThrustModel::Enhanced;
+    sim.world.as_mut().unwrap().set_dev_spells(Hx::FIRST, true);
+    sim.world.as_mut().unwrap().grant_all_spells(Hx::FIRST);
+    sim.step(&FlightInput {
+        equip_left: Some(SpellId(2)),
+        ..Default::default()
+    });
+    let yaw0 = sim.flyer[Hx::FIRST].yaw;
+    for _ in 0..ticks {
+        sim.step(&FlightInput {
+            fire_left: true,
+            strafe,
+            ..Default::default()
+        });
+    }
+    assert!(
+        sim.world
+            .as_ref()
+            .unwrap()
+            .accel_override(Hx::FIRST)
+            .is_some(),
+        "the boost is live"
+    );
+    (sim.flyer[Hx::FIRST], yaw0)
+}
+
+/// ENHANCED CONTROLS — STRAFE UNDER ACCELERATE (player design
+/// 2026-11-29). The strafe works while boosted, at NORMAL strafe speed,
+/// and the boost's speed is not raised by it (no √2 diagonal): the
+/// travel vector only turns off the hull axis. The heading stays put
+/// and the carpet banks toward the strafe side.
+#[test]
+fn accelerate_strafes_at_normal_speed_without_the_diagonal_boost() {
+    let (plain, yaw0) = boosted_run(0.0, 40);
+    let (right, yaw1) = boosted_run(1.0, 40);
+    let (left, _) = boosted_run(-1.0, 40);
+    let speed = |f: &mgc_sim::Flyer| f.vx.hypot(f.vz);
+    let lat = |f: &mgc_sim::Flyer, yaw: f32| f.vx * yaw.cos() + f.vz * yaw.sin();
+    // The strafe is LIVE (it used to blend away to nothing).
+    assert!(
+        lat(&right, yaw1) > 1.0,
+        "strafing right moves right: {}",
+        lat(&right, yaw1)
+    );
+    assert!(lat(&left, yaw1) < -1.0, "and left moves left");
+    // ...at normal speed: a third of the boost's speed (factor 3).
+    let ratio = lat(&right, yaw1) / speed(&plain);
+    assert!(
+        (ratio - 1.0 / 3.0).abs() < 0.03,
+        "strafe = 1/3 of the boost, got {ratio}"
+    );
+    // The vector keeps the boost's length — no √2 bonus.
+    let gain = speed(&right) / speed(&plain);
+    assert!(
+        (gain - 1.0).abs() < 0.01,
+        "boosted speed unchanged by strafe, got ×{gain}"
+    );
+    // The carpet still looks forward, and leans into the drift.
+    assert!((right.yaw - yaw0).abs() < 1e-4, "the heading holds");
+    assert!(plain.roll.abs() < 1e-4, "no drift, no bank");
+    assert!(
+        right.roll > 0.1,
+        "banks right into a right drift: {}",
+        right.roll
+    );
+    assert!(
+        left.roll < -0.1,
+        "banks left into a left drift: {}",
+        left.roll
+    );
+}
+
+/// …and the UNBOOSTED diagonal stays retail's: thrust + strafe together
+/// fly √2 × cruise — the designers' own escape move, deliberately kept —
+/// leaning gently toward the strafe (the plain strafe lean).
+#[test]
+fn unboosted_thrust_and_strafe_keep_the_diagonal() {
+    let run = |strafe: f32| {
+        let mut sim = Simulation::with_world(flat_world());
+        sim.thrust_model[Hx::FIRST] = ThrustModel::Enhanced;
+        for _ in 0..80 {
+            sim.step(&FlightInput {
+                thrust: 1.0,
+                strafe,
+                ..Default::default()
+            });
+        }
+        sim.flyer[Hx::FIRST]
+    };
+    let (fwd, diag) = (run(0.0), run(1.0));
+    let gain = diag.vx.hypot(diag.vz) / fwd.vx.hypot(fwd.vz);
+    assert!(
+        (gain - 2f32.sqrt()).abs() < 0.02,
+        "the √2 diagonal, got ×{gain}"
+    );
+    assert!(
+        fwd.roll.abs() < 1e-4,
+        "straight ahead stays level: {}",
+        fwd.roll
+    );
+    assert!(
+        diag.roll > 0.08 && diag.roll < 0.16,
+        "the diagonal leans gently right: {}",
+        diag.roll
+    );
+}

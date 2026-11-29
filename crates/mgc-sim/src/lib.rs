@@ -359,19 +359,104 @@ const CHASE_GAIN: f32 = 5.0;
 /// so the app's frame-rate crosshair prediction clamps identically.
 pub const LEAD_MAX: f32 = 0.6;
 /// Bank = BANK_SCALE · turn_rate (rad/s) · signed forward speed
-/// (tiles/s), clamped ±BANK_MAX — camera roll only, zero when
-/// standing, gated off while strafing. Retuned 2026-07-23 (player:
+/// (tiles/s), through the soft knee [`bank_knee`] (±BANK_MAX) —
+/// camera roll only, zero when standing. Retuned 2026-07-23 (player:
 /// 0.030 slammed every turn to the clamp): a max-rate turn at cruise
-/// now banks ~11°, leaving the clamp for Accelerate-boosted turns.
+/// banks ~14°, leaving the top of the range for Accelerate-boosted
+/// turns.
 const BANK_SCALE: f32 = 0.015;
 const BANK_MAX: f32 = 0.6;
+/// The DRIFT bank (player design 2026-11-29): while Accelerate drives
+/// the carpet, a strafe deflects the path off the hull axis and the
+/// carpet leans INTO that deflection — roll per radian of the angle
+/// between the travel vector and the heading. Full strafe deflects by
+/// `asin(1/|k|)`: 30° at k = 2, 19.5° at 3, 14.5° at 4, so this banks
+/// ~21° / ~14° / ~10° before the knee.
+const DRIFT_BANK_GAIN: f32 = 0.7;
+/// The PLAIN strafe lean (player, 2026-11-29: "strafe leaves things
+/// completely inert" — the turn lean is speed-dependent, the strafe
+/// should be too): below boosted speeds the sideways velocity leans the
+/// carpet at this many radians per tile/s — a full strafe at cruise
+/// (7.5 tiles/s) leans ~0.12 rad (~7°), about half a full-rate turn's
+/// lean at cruise. The strafe still ADDS its own velocity component
+/// (the √2 diagonal stays).
+const STRAFE_BANK_PER_SPEED: f32 = 0.016;
+/// The band of plan speed, in multiples of the cruise, over which the
+/// strafe lean hands over from the plain law ([`STRAFE_BANK_PER_SPEED`],
+/// velocity-proportional) to the boosted one ([`DRIFT_BANK_GAIN`], by
+/// deflection angle): an unboosted carpet tops out at √2 × cruise (the
+/// retail thrust + strafe diagonal, kept on purpose) and every
+/// Accelerate tier runs at ≥ 2 × cruise, so each regime keeps its own
+/// law and the boost ramp never steps.
+const DRIFT_FADE: (f32, f32) = (1.45, 1.95);
+
+/// The bank's INERTIA (player design 2026-11-29): the published roll
+/// follows the bank law through a first-order lag with this time
+/// constant, seconds — 63% of a change at 100 ms, 86% at 200 ms. The
+/// law itself is instantaneous (`turn_rate × speed`), and the turn rate
+/// steps a tick at a time (a mouse delta lands in the steering lead
+/// whole; a flick pins the capped turn rate), so without the lag the
+/// lean snapped between a few discrete amounts. Camera roll only —
+/// nothing in the world reads it.
+const BANK_TAU: f32 = 0.1;
+
+/// One tick of the bank's lag from `cur` toward `target`, the SHORT
+/// way round: a barrel roll hands the roll back masked into [0, 2π)
+/// (retail's `& 0x7FF` view write), so −1° can arrive as 359° and must
+/// not unwind through a full turn. The result is wrapped to (−π, π].
+fn bank_lag(cur: f32, target: f32) -> f32 {
+    use std::f32::consts::{PI, TAU};
+    let wrap = |a: f32| (a + PI).rem_euclid(TAU) - PI;
+    let k = 1.0 - (-TICK_DT / BANK_TAU).exp();
+    wrap(cur + wrap(target - cur) * k)
+}
+
+/// The soft knee every bank passes through: slope 1 at level (small
+/// banks are exactly the linear law), saturating smoothly toward
+/// ±BANK_MAX instead of slamming into a hard clamp — Accelerate turns
+/// used to sit pinned on the clamp for their whole length (polish,
+/// 2026-11-29).
+fn bank_knee(x: f32) -> f32 {
+    BANK_MAX * (x / BANK_MAX).tanh()
+}
 
 /// The enhanced mover's bank law in one place: `turn_rate` in rad/s,
 /// `fwd_speed` the SIGNED forward speed in tiles/s. Public so the
 /// app's `--thirdperson` chase view can bank the subject sprite off
 /// the recorded motion with exactly the formula the camera uses.
 pub fn enhanced_bank(turn_rate: f32, fwd_speed: f32) -> f32 {
-    (BANK_SCALE * turn_rate * fwd_speed).clamp(-BANK_MAX, BANK_MAX)
+    bank_knee(BANK_SCALE * turn_rate * fwd_speed)
+}
+
+/// [`enhanced_bank`] plus the STRAFE lean: `lat_speed` is the
+/// velocity's component along the hull's RIGHT vector (tiles/s). The
+/// carpet keeps looking along its heading and leans toward the side it
+/// slides to — the same sign as a turn that way, whichever way it
+/// flies. Two regimes, handed over by plan speed ([`DRIFT_FADE`]):
+/// plain flight leans in proportion to the sideways SPEED
+/// ([`STRAFE_BANK_PER_SPEED`]), boosted flight by the travel vector's
+/// DEFLECTION off the hull ([`DRIFT_BANK_GAIN`]). Public for the chase
+/// view, which derives both speeds from recorded poses.
+pub fn enhanced_bank_drift(turn_rate: f32, fwd_speed: f32, lat_speed: f32) -> f32 {
+    let plan = fwd_speed.hypot(lat_speed) / FAITHFUL_CRUISE_TPS;
+    let w = ((plan - DRIFT_FADE.0) / (DRIFT_FADE.1 - DRIFT_FADE.0)).clamp(0.0, 1.0);
+    let plain = STRAFE_BANK_PER_SPEED * lat_speed;
+    let boosted = DRIFT_BANK_GAIN * lat_speed.atan2(fwd_speed.abs());
+    bank_knee(BANK_SCALE * turn_rate * fwd_speed + (1.0 - w) * plain + w * boosted)
+}
+
+/// The Accelerate velocity target under strafe (player design
+/// 2026-11-29), as `(forward, lateral)` tiles/s along the hull: the
+/// strafe keeps its NORMAL speed (`strafe · vmax`, never boosted) and
+/// the forward leg gives up exactly what keeps the vector's length at
+/// the boost's `|k| · vmax` — no √2 diagonal while boosted. Unboosted
+/// flight keeps retail's diagonal (thrust and strafe add), deliberately:
+/// the designers left it in and it is the escape move.
+fn boost_target(k: f32, strafe: f32, vmax: f32) -> (f32, f32) {
+    let top = k.abs() * vmax;
+    let lat = (strafe.clamp(-1.0, 1.0) * vmax).clamp(-top, top);
+    let fwd = (top * top - lat * lat).max(0.0).sqrt() * k.signum();
+    (fwd, lat)
 }
 
 // --- Enhanced-altitude: the desired-altitude law (deliberate
@@ -1582,9 +1667,13 @@ impl Simulation {
         // The carpet's bank, its speed scaled to the carpet's range: a
         // full-speed ghost banks as a carpet at full cruise does.
         let fwd_sp = f.vx * sy - f.vz * cy;
-        f.roll = enhanced_bank(
-            self.turn_rate[hx],
-            fwd_sp * FAITHFUL_CRUISE_TPS / GHOST_SPEED,
+        // The strafe lean reads the strafe INTENT, as the carpet's does
+        // (see the kernel) — the ghost's speed scaled to the carpet's.
+        let lat_sp = input.strafe.clamp(-1.0, 1.0) * GHOST_SPEED;
+        let scale = FAITHFUL_CRUISE_TPS / GHOST_SPEED;
+        f.roll = bank_lag(
+            f.roll,
+            enhanced_bank_drift(self.turn_rate[hx], fwd_sp * scale, lat_sp * scale),
         );
         let g = self.ground_height(self.flyer[hx].x, self.flyer[hx].z);
         let f = &mut self.flyer[hx];
@@ -1836,7 +1925,12 @@ impl Simulation {
         // The proportional bank (ruling 5 + the 2026-07-27 forward-
         // projection amendment).
         let fwd_sp = f.vx * fwd[0] + f.vz * fwd[2];
-        f.roll = enhanced_bank(self.turn_rate[hx], fwd_sp);
+        // The strafe lean reads the strafe INTENT (see the kernel).
+        let lat_sp = input.strafe.clamp(-1.0, 1.0) * FAITHFUL_CRUISE_TPS;
+        f.roll = bank_lag(
+            f.roll,
+            enhanced_bank_drift(self.turn_rate[hx], fwd_sp, lat_sp),
+        );
     }
 
     /// The enhanced-altitude band + cap for one arm: `(hi, cap_abs)` —
@@ -1992,25 +2086,29 @@ impl flight::CarpetPropel for EnhancedKernel<'_> {
         f.yaw += step;
         f.pitch = (f.pitch + input.pitch_delta).clamp(-MAX_PITCH, MAX_PITCH);
 
-        // Float thrust + drag in the yaw ground plane; the Accelerate
-        // override replaces the thrust (strafe stays live).
+        // Float thrust + drag in the yaw ground plane. The Accelerate
+        // override replaces BOTH inputs with its own target: the boost
+        // forward and the strafe at normal speed, the vector's length
+        // held at the boost's ([`boost_target`]). Feeding the strafe
+        // impulse as well would only re-add the diagonal it removes.
         let (sy, cy) = f.yaw.sin_cos();
         let fwd = [sy, -cy];
         let right = [cy, sy];
-        let thrust = if self.over.is_some() {
-            0.0
+        let (thrust, strafe) = if self.over.is_some() {
+            (0.0, 0.0)
         } else {
-            input.thrust
+            (input.thrust, input.strafe)
         };
-        f.vx += (fwd[0] * thrust + right[0] * input.strafe) * ACCEL * TICK_DT;
-        f.vz += (fwd[1] * thrust + right[1] * input.strafe) * ACCEL * TICK_DT;
+        f.vx += (fwd[0] * thrust + right[0] * strafe) * ACCEL * TICK_DT;
+        f.vz += (fwd[1] * thrust + right[1] * strafe) * ACCEL * TICK_DT;
         f.vx *= DRAG_PER_TICK;
         f.vz *= DRAG_PER_TICK;
         f.vy = 0.0;
         if let Some(k) = self.over {
             let vmax = ACCEL * TICK_DT * DRAG_PER_TICK / (1.0 - DRAG_PER_TICK);
-            f.vx += (fwd[0] * k * vmax - f.vx) * 0.5;
-            f.vz += (fwd[1] * k * vmax - f.vz) * 0.5;
+            let (tf, tl) = boost_target(k, input.strafe, vmax);
+            f.vx += (fwd[0] * tf + right[0] * tl - f.vx) * 0.5;
+            f.vz += (fwd[1] * tf + right[1] * tl - f.vz) * 0.5;
         }
 
         // The web: the slow level scales the step, the paralyze
@@ -2049,7 +2147,15 @@ impl flight::CarpetPropel for EnhancedKernel<'_> {
         } else {
             st.z
         };
-        f.roll = enhanced_bank(*self.turn_rate, fwd_sp);
+        // The strafe lean reads the strafe INTENT — the sideways speed
+        // the strafe asks for (normal strafe speed, boosted or not; the
+        // boost target's own lateral leg), scaled by the web — NOT the
+        // measured slide: in a plain turn the drag-lagged velocity skids
+        // OUTWARD, and a measured lean would read that skid as a strafe
+        // the other way and eat into the turn's own lean. The bank lag
+        // eases it in and out.
+        let lat_sp = input.strafe.clamp(-1.0, 1.0) * FAITHFUL_CRUISE_TPS * web;
+        f.roll = bank_lag(f.roll, enhanced_bank_drift(*self.turn_rate, fwd_sp, lat_sp));
         let q = |t: f32| ((t * 256.0).floor() as i64).rem_euclid(65536) as u16;
         let cand = (q(f.x), q(f.z), z);
         f.y = z as f32 / 256.0;
@@ -3051,6 +3157,82 @@ mod tests {
         );
     }
 
+    /// The Accelerate strafe target keeps the boost's length at every
+    /// factor, the strafe leg at normal speed, the sign of the boost
+    /// on the forward leg.
+    #[test]
+    fn the_boost_target_holds_the_boost_speed() {
+        for k in [2.0f32, 3.0, 4.0, -2.0, -3.0] {
+            for s in [-1.0f32, -0.5, 0.0, 0.5, 1.0] {
+                let (f, l) = super::boost_target(k, s, 7.5);
+                assert!((f.hypot(l) - k.abs() * 7.5).abs() < 1e-4, "k={k} s={s}");
+                assert!((l - s * 7.5).abs() < 1e-4, "normal strafe speed");
+                assert!(f * k > 0.0, "the forward leg keeps the boost's sign");
+            }
+        }
+        // Full strafe deflects by asin(1/|k|): 30° at k = 2.
+        let (f, l) = super::boost_target(2.0, 1.0, 1.0);
+        assert!((l.atan2(f) - std::f32::consts::FRAC_PI_6).abs() < 1e-4);
+    }
+
+    /// The bank's inertia: a step in the target eases in (63% one time
+    /// constant later, never overshooting), and a roll handed back as
+    /// 359° after a barrel roll heads for −1° the short way.
+    #[test]
+    fn the_bank_lag_eases_in_and_takes_the_short_way() {
+        let mut r = 0.0f32;
+        let mut seen = Vec::new();
+        for _ in 0..24 {
+            r = super::bank_lag(r, 0.4);
+            seen.push(r);
+        }
+        assert!(seen[0] > 0.0 && seen[0] < 0.2, "no snap: {}", seen[0]);
+        assert!(
+            seen.windows(2).all(|w| w[1] > w[0] && w[1] <= 0.4),
+            "monotone, no overshoot"
+        );
+        // 0.1 s = 2.4 ticks at 24 Hz: between ticks 2 and 3 it crosses 63%.
+        assert!(seen[1] < 0.63 * 0.4 && seen[2] > 0.63 * 0.4, "{seen:?}");
+        assert!((seen[23] - 0.4).abs() < 1e-3, "settled within a second");
+        let wrapped = std::f32::consts::TAU - 0.01;
+        let next = super::bank_lag(wrapped, -0.02);
+        assert!(next.abs() < 0.03, "the short way round, wrapped: {next}");
+    }
+
+    /// The bank law: slope 1 at level (small banks are the old linear
+    /// law), a smooth saturation under BANK_MAX, and the drift term
+    /// silent below boosted speeds.
+    #[test]
+    fn the_bank_knee_and_the_drift_fade() {
+        let lin = BANK_SCALE * 0.5 * 2.0;
+        assert!(
+            (enhanced_bank(0.5, 2.0) - lin).abs() < 1e-4,
+            "linear near level"
+        );
+        let big = enhanced_bank(2.4, 30.0);
+        assert!(
+            big < BANK_MAX && big > 0.9 * BANK_MAX,
+            "saturates softly: {big}"
+        );
+        assert!(
+            enhanced_bank(2.4, 29.0) < big,
+            "still monotone near the top"
+        );
+        // Unboosted: the plain strafe lean, by sideways speed alone —
+        // the same at the √2 diagonal as strafing on its own.
+        let c = FAITHFUL_CRUISE_TPS;
+        let plain = enhanced_bank_drift(0.0, 0.0, c);
+        assert!((plain - bank_knee(STRAFE_BANK_PER_SPEED * c)).abs() < 1e-5);
+        assert!((enhanced_bank_drift(0.0, c, c) - plain).abs() < 1e-5);
+        assert!(plain > 0.1 && plain < 0.13, "~7° at cruise: {plain}");
+        // Boosted ×3 with a full strafe: leans into the drift.
+        let b = enhanced_bank_drift(0.0, (8.0f32).sqrt() * c, c);
+        assert!(b > 0.2, "drift bank at ×3: {b}");
+        assert!(enhanced_bank_drift(0.0, (8.0f32).sqrt() * c, -c) < -0.2);
+        // Flying a backward boost, a right drift still leans right.
+        assert!(enhanced_bank_drift(0.0, -(8.0f32).sqrt() * c, c) > 0.2);
+    }
+
     #[test]
     fn strafe_does_not_cancel_the_forward_bank() {
         // Player ruling 2026-07-27: banking follows the forward/backward
@@ -3089,11 +3271,11 @@ mod tests {
         }
     }
 
+    /// Player ruling 2026-11-29 (reversing the 2026-07-27 "strafe keeps
+    /// the view level"): a plain strafe leans the carpet a little toward
+    /// the side it slides to, in proportion to the sideways speed.
     #[test]
-    fn strafe_alone_ignores_the_sideways_drift() {
-        // The forward projection `v·fwd` excludes the instantaneous
-        // strafe-aligned velocity, so strafing straight sideways with
-        // no turn keeps the view level.
+    fn strafe_alone_leans_gently_into_the_slide() {
         let mut sim = Simulation::new();
         sim.thrust_model[Hx::FIRST] = ThrustModel::Enhanced;
         let strafe_only = FlightInput {
@@ -3103,11 +3285,21 @@ mod tests {
         for _ in 0..40 {
             sim.step(&strafe_only);
         }
+        let roll = sim.flyer[Hx::FIRST].roll;
         assert!(
-            sim.flyer[Hx::FIRST].roll.abs() < 0.02,
-            "pure sideways drift does not bank, roll={}",
-            sim.flyer[Hx::FIRST].roll
+            roll > 0.08 && roll < 0.16,
+            "a gentle right lean, roll={roll}"
         );
+        // …and the other way for a left strafe.
+        let mut sim = Simulation::new();
+        sim.thrust_model[Hx::FIRST] = ThrustModel::Enhanced;
+        for _ in 0..40 {
+            sim.step(&FlightInput {
+                strafe: -1.0,
+                ..Default::default()
+            });
+        }
+        assert!(sim.flyer[Hx::FIRST].roll < -0.08);
     }
 
     #[test]
