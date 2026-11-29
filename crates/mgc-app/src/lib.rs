@@ -848,10 +848,14 @@ struct LoadedLevel {
     /// 1-13 are the cutscene banks the movie player selects).
     audio_bank: u32,
     /// The level-music pick: MC2 = ONE looping XMI by MapType
-    /// (mc2-night/day/cave — docs/traces/mc2-music-law.md); MC1
-    /// stays the INTERIM cgame1-3 level cycle until its
-    /// song-command source data is traced.
+    /// (mc2-night/day/cave — docs/traces/mc2-music-law.md); MC1/HW
+    /// = retail's level-seeded roll ([`mc1_song_roll`],
+    /// docs/traces/mc1-music-law.md), re-rolled by every restart.
     music_track: Option<String>,
+    /// MC1/HW only: the song roll's live state (retail's `%esi` in
+    /// `TopProcedure_340B0`) — seeded with the level number at level
+    /// entry, stepped once per attempt. `None` on MC2.
+    mc1_song_state: Option<u16>,
     /// 0-based level number = the `CdTracks_DB080` speech row
     /// (docs/traces/mc2-voiceover-triggers.md §4).
     level_number: u32,
@@ -1789,14 +1793,17 @@ fn load_level_with(
     } else {
         0
     };
-    let music_track = Some(if audio_game == "mc2" {
-        match package.header.as_ref().map(|h| h.map_type) {
+    // MC1/HW: the level entry seeds the roll with the level number
+    // and the first attempt steps it once (a mid-level save load is a
+    // level entry too — player-ruled 2026-11-29: it simply rolls).
+    let mc1_song_state = (audio_game != "mc2").then(|| mc1_song_roll(package.meta.level as u16));
+    let music_track = Some(match mc1_song_state {
+        Some(p) => mc1_song_track(p),
+        None => match package.header.as_ref().map(|h| h.map_type) {
             Some(mgc_formats::MapType::Night) => "mc2-night".to_string(),
             Some(mgc_formats::MapType::Cave) => "mc2-cave".to_string(),
             _ => "mc2-day".to_string(),
-        }
-    } else {
-        format!("cgame{}", 1 + package.meta.level as usize % 3)
+        },
     });
 
     // Plausible spellbook (playtest instrument): the union of spell
@@ -1938,6 +1945,7 @@ fn load_level_with(
         audio_dir,
         audio_bank,
         music_track,
+        mc1_song_state,
         level_number: package.meta.level,
         bundle_variant: variant.to_string(),
         entry_sha256: package.meta.source.as_ref().map(|s| s.entry_sha256.clone()),
@@ -4435,6 +4443,27 @@ impl App {
         audio.event(14, mgc_audio::Source::Player, &listener);
     }
 
+    /// MC1/HW restart: start the freshly rolled song from the top.
+    /// Retail stops the music after every attempt (`sub_20E60` clears
+    /// `word_939D2`) before the roll, so even a repeat of the same
+    /// song restarts — and `play_music` alone is a no-op on the
+    /// playing track. MC2 keeps its map-type track running.
+    fn restart_level_music(&mut self) {
+        let Some(sess) = self.session.as_deref() else {
+            return;
+        };
+        if sess.level.mc1_song_state.is_none() || !self.cfg.audio.music {
+            return;
+        }
+        let track = sess.level.music_track.clone();
+        if let (Some(a), Some(track)) = (&mut self.audio, track) {
+            a.stop_music();
+            if let Err(e) = a.play_music(&track, true) {
+                eprintln!("note: music: {e}");
+            }
+        }
+    }
+
     /// Castle-less death: rebuild the pristine world (the original
     /// restarts the level) and reset the flyer to the level start.
     fn restart_level(&mut self) {
@@ -4511,7 +4540,16 @@ impl App {
             sess.bolts.clear();
             self.castle_pos = None;
             self.won_handled = false;
+            // MC1/HW: the restart is another attempt — retail loops
+            // straight back to the roll WITHOUT re-seeding, so the song
+            // usually changes (docs/traces/mc1-music-law.md §3).
+            if let Some(p) = sess.level.mc1_song_state {
+                let p = mc1_song_roll(p);
+                sess.level.mc1_song_state = Some(p);
+                sess.level.music_track = Some(mc1_song_track(p));
+            }
         }
+        self.restart_level_music();
         self.sync_world();
         println!("level restarted (died without a castle)");
     }
@@ -12005,6 +12043,22 @@ fn run_flock_probe(
 /// the mode). None for MC1/HW — their certified presentation keeps
 /// the renderer's hand-picked haze constant until the sky trace
 /// lands (the same TABLES row-0 structure exists there too).
+/// One step of the MC1/HW level-song roll — `TopProcedure_340B0`'s
+/// register LCG, `p = 9377·p + 9439` (CARPET.EXE file 0x4cb2b, HIDDEN.EXE
+/// 0x4d0e6). Only the low 16 bits reach the song pick, so `u16`
+/// wrapping is exact. Seeded with the 0-based level number at level
+/// entry; stepped once per attempt (docs/traces/mc1-music-law.md).
+fn mc1_song_roll(p: u16) -> u16 {
+    p.wrapping_mul(9377).wrapping_add(9439)
+}
+
+/// The song a roll state picks: `p % 3 + 1` → TAB records 1..=3,
+/// `cgame1`..`cgame3` (record 4 = `csetup`, the menu song). The EXE's
+/// sign-extended `div` cannot differ: `0xFFFF0000 ≡ 0 (mod 3)`.
+fn mc1_song_track(p: u16) -> String {
+    format!("cgame{}", p % 3 + 1)
+}
+
 fn mc2_sky_srgb(level: &LoadedLevel) -> Option<[f32; 3]> {
     if !matches!(level.game, mgc_sim::ids::GameId::Mc2) {
         return None;
@@ -14967,6 +15021,55 @@ mod replay_gate_tests {
         );
         save.secrets[0].activated = 1;
         assert!(mc2_map_launch_replayed(&save, secret), "a completed secret");
+    }
+}
+
+#[cfg(test)]
+mod mc1_song_tests {
+    use super::{mc1_song_roll, mc1_song_track};
+
+    fn song(p: u16) -> u8 {
+        mc1_song_track(p)
+            .strip_prefix("cgame")
+            .unwrap()
+            .parse()
+            .unwrap()
+    }
+
+    /// The first attempt at each level: seed = 0-based level, one
+    /// step. Retail's first ten levels play 2 1 3 2 1 3 1 3 2 1 — the
+    /// three-cycle `(2L + 1) mod 3` with a phase skip at each 16-bit
+    /// wrap (here between levels 6 and 7), NOT the old `1 + L % 3`.
+    #[test]
+    fn the_first_attempt_song_is_the_level_seeded_roll() {
+        let first: Vec<u8> = (0..20u16).map(|l| song(mc1_song_roll(l))).collect();
+        assert_eq!(
+            first,
+            [2, 1, 3, 2, 1, 3, 1, 3, 2, 1, 3, 2, 1, 2, 1, 3, 2, 1, 3, 2]
+        );
+    }
+
+    /// Each restart steps the SAME state again — no re-seed — so level 1
+    /// (index 0) restarts as 1, 1, 2, 1 after its first-attempt 2.
+    #[test]
+    fn a_restart_rolls_on_from_the_previous_attempt() {
+        let mut p = mc1_song_roll(0);
+        let mut seq = vec![song(p)];
+        for _ in 0..4 {
+            p = mc1_song_roll(p);
+            seq.push(song(p));
+        }
+        assert_eq!(seq, [2, 1, 1, 2, 1]);
+    }
+
+    /// The EXE's `movswl %si` + unsigned `div 3` (CARPET.EXE 0x4cb3e)
+    /// agrees with the plain u16 modulo on every state.
+    #[test]
+    fn the_sign_extended_modulo_matches_the_u16_one() {
+        for p in 0..=u16::MAX {
+            let exe = (p as i16 as i32 as u32) % 3 + 1;
+            assert_eq!(exe as u16, p % 3 + 1, "p = {p:#x}");
+        }
     }
 }
 
