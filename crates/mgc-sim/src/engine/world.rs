@@ -10277,6 +10277,9 @@ impl World {
         self.g.skeletons_convert_traders = crate::engine::features::HashSilent(
             self.patches.skeletons_convert_traders && !self.strict_retail,
         );
+        self.g.autoaim_wake_blink = crate::engine::features::HashSilent(
+            self.patches.autoaim_wake_blink && !self.strict_retail,
+        );
         for st in seats.iter_mut() {
             let hx = st.hx;
             self.g.set_player_rebound(hx, self.players[hx].rebound);

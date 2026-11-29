@@ -43,6 +43,7 @@
       "wheel_spells": true
     },
     "patches": {
+      "autoaim_wake_blink": "patched",
       "ball_ground_track": "patched",
       "ball_owner_recolor": "patched",
       "castle_latch_bug": "patched",

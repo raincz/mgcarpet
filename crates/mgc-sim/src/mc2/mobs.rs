@@ -6628,6 +6628,16 @@ impl Gen {
     /// [`Self::mc2_awake_pass`] against every human seat's reference
     /// pose (`refs`, one per seat; one seat = retail's `playerIndex`).
     pub(crate) fn mc2_awake_pass_refs(&mut self, ctx: &MobCtx, refs: &[(u16, u16)]) {
+        // Echo the pass's inputs for the aim scans' blink test
+        // (`Gen::wake_rearms_next`) — read-only, before any walk.
+        {
+            let w = &mut self.wake_inputs.0;
+            w.mc2 = true;
+            w.refs.clear();
+            w.refs.extend_from_slice(refs);
+            w.gate_sq = 0x240_0000;
+            w.balls_map_wide = ctx.patches.map_wide_ball_rolling && !ctx.strict;
+        }
         // ⭐⭐⭐ THE FIRST LOOP IS THE 29 PER-MODEL ROSTER CHAINS IN
         // MODEL ORDER, NOT THE POOL IN SLOT ORDER. `sub_68BF0`
         // (EF:55822-24) is `for (i = 0; i < 29; i++) for (jx =
@@ -6820,6 +6830,71 @@ mod tests {
     /// three bodies stamp over it, and ended on 7 — one high for the
     /// whole seven-tick countdown.
     /// `MGC_NO_MC2_AWAKE_ROSTER_ORDER=1` reverts and this test fails.
+    /// PATCH `autoaim_wake_blink`, MC2 half — `sub_68C70`'s own
+    /// predicate: the blink tick is admitted for a creature and a
+    /// sphere (fool's included) in the gate, every 17-tick cycle; a
+    /// HIDDEN creature (`byte[0] & 1` — never re-woken), an `f59`
+    /// hold, a reap-flagged record and one out of radius stay out.
+    #[test]
+    fn the_aim_gate_closes_the_wake_blink_and_nothing_else_mc2() {
+        use crate::engine::features::{HashSilent, SeatView};
+        let mut g = w3v_flat_gen();
+        let c = g.new_event().expect("creature");
+        let f = g.new_event().expect("sphere");
+        {
+            let e = &mut g.ent[c];
+            e.class64 = 5;
+            e.model65 = 0;
+            e.act_life = 4000;
+            e.x = 1000;
+            e.y = 1000;
+            e.f58 = 0;
+        }
+        {
+            let e = &mut g.ent[f];
+            e.class64 = 10;
+            e.model65 = 57;
+            e.x = 2000;
+            e.y = 0;
+            e.f58 = 0;
+        }
+        g.rebuild_mob_chains_mc2();
+        let ctx = MobCtx {
+            phx: crate::engine::world::Hx::FIRST,
+            strict: false,
+            patches: crate::patches::WorldPatches::RETAIL,
+            mc2_turn: 0,
+        };
+        *g.view_mut(crate::engine::world::Hx::FIRST) = SeatView::default();
+        for patched in [false, true] {
+            g.autoaim_wake_blink = HashSilent(patched);
+            let (mut blind_c, mut blind_f) = (0, 0);
+            for _ in 0..34 {
+                g.mc2_awake_pass(&ctx);
+                blind_c += !g.aim_awake(c) as u32;
+                blind_f += !g.aim_awake(f) as u32;
+            }
+            let want = if patched { 0 } else { 2 };
+            assert_eq!((blind_c, blind_f), (want, want), "patched={patched}");
+        }
+        g.autoaim_wake_blink = HashSilent(true);
+        while g.ent[c].f58 != 0 {
+            g.mc2_awake_pass(&ctx);
+        }
+        assert!(g.aim_awake(c), "the blink tick is admitted");
+        g.ent[c].flags |= 1;
+        assert!(!g.aim_awake(c), "hidden: the pass never re-wakes it");
+        g.ent[c].flags &= !1;
+        g.ent[c].f59 = 2;
+        assert!(!g.aim_awake(c), "an f59 hold: still asleep next pass");
+        g.ent[c].f59 = 0;
+        g.ent[c].flags |= 0x400;
+        assert!(!g.aim_awake(c), "reap-flagged: not walked");
+        g.ent[c].flags &= !0x400;
+        g.ent[c].x = 9000;
+        assert!(!g.aim_awake(c), "out of the 24-tile gate: genuinely asleep");
+    }
+
     #[test]
     fn the_awake_pass_stamps_a_low_model_parent_before_a_high_model_child() {
         let mut g = w3v_flat_gen();

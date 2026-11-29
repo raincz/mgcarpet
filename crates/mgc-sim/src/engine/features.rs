@@ -763,6 +763,8 @@ impl Gen {
             player_vel,
             mc2_flyers_clear,
             skeletons_convert_traders,
+            autoaim_wake_blink,
+            wake_inputs,
             human_roll_0x20,
             player_rebound_reg,
             player_chain,
@@ -915,6 +917,10 @@ impl Gen {
         mc2_flyers_clear.hash(h);
         h.section(|| "g.skeletons_convert_traders".into());
         skeletons_convert_traders.hash(h);
+        h.section(|| "g.autoaim_wake_blink".into());
+        autoaim_wake_blink.hash(h);
+        h.section(|| "g.wake_inputs".into());
+        wake_inputs.hash(h);
         h.section(|| "g.human_roll_0x20".into());
         human_roll_0x20.hash(h);
         h.section(|| "g.player_rebound_reg".into());
@@ -1784,6 +1790,18 @@ pub(crate) struct Gen {
     /// ctx to read the set from. Config echo: not on the wire, not
     /// hashed.
     pub(crate) skeletons_convert_traders: HashSilent<bool>,
+    /// The `autoaim_wake_blink` patch arm, republished per tick from
+    /// `World::patches` (off under `strict_retail`) — the aim scans
+    /// ([`Gen::aim_awake`]) have no ctx to read the set from. Config
+    /// echo: not on the wire, not hashed.
+    pub(crate) autoaim_wake_blink: HashSilent<bool>,
+    /// What THIS tick's wake pre-pass ran on — its reference poses,
+    /// gate and sphere arm — kept so [`Gen::aim_awake`] can ask the
+    /// pass's own question ("will the next pass re-arm this record?")
+    /// without re-deriving the phase-sensitive poses. Rewritten by
+    /// every pre-pass, before any aim scan of the tick runs, so it
+    /// needs no snapshot. Not hashed.
+    pub(crate) wake_inputs: HashSilent<WakeInputs>,
     /// ⭐ THE OUT-OF-POOL HUMAN'S `roll_0x20_32` — retail's TARGET-YAW
     /// word on the human carpet record, which the port has nowhere
     /// else to put (the conformance carpet is out of pool and
@@ -2484,6 +2502,83 @@ impl<const TAG: u8> std::hash::Hash for Mc2Quiet<TAG> {
 /// a bare field here would.
 #[derive(Default, Clone, Copy)]
 pub(crate) struct HashSilent<T>(pub T);
+
+/// The inputs of one wake pre-pass ([`Gen::mob_awake_pass_refs`] /
+/// [`Gen::mc2_awake_pass_refs`]), echoed for [`Gen::aim_awake`].
+#[derive(Debug, Default, Clone)]
+pub(crate) struct WakeInputs {
+    /// Which pass ran: MC2's `sub_68C70` (hidden skip, its own walk
+    /// set) or MC1's `sub_54F80`.
+    pub(crate) mc2: bool,
+    /// One reference pose per human seat, as the pass measured them.
+    pub(crate) refs: Vec<(u16, u16)>,
+    /// The squared 2-D wake radius (24 tiles).
+    pub(crate) gate_sq: i64,
+    /// `map_wide_ball_rolling` in force: spheres re-arm with no radius.
+    pub(crate) balls_map_wide: bool,
+}
+
+impl Gen {
+    /// THE AIM SCANS' AWAKE GATE — retail's truthiness on
+    /// `byte_0x39_57` (`f58 & 0xFF != 0`), plus, under the
+    /// `autoaim_wake_blink` patch, the one-tick BLINK: a record at 0
+    /// that the next wake pre-pass re-arms ([`Self::wake_rearms_next`]).
+    /// Read by the aim scans ONLY — the damage intake, the creature
+    /// brains and the wake pass itself keep the raw byte.
+    pub(crate) fn aim_awake(&self, i: usize) -> bool {
+        (self.ent[i].f58 & 0xFF) != 0 || (self.autoaim_wake_blink.0 && self.wake_rearms_next(i))
+    }
+
+    /// Would the NEXT wake pre-pass re-arm record `i` (`f58` 0 → 16)?
+    /// The pass's own predicate, member by member, against the inputs
+    /// THIS tick's pass ran on ([`WakeInputs`]):
+    ///
+    /// * MC2 `sub_68C70` (EF:55494, [`Gen::mc2_awake_pass_refs`]):
+    ///   walked = a live class-5 roster member (not 0xB4/0xE8/0xEA,
+    ///   not reap-flagged) or a class-10 sphere (39/40/57, not
+    ///   reap-flagged); hidden (`byte[0] & 1`) never wakes; an `f59`
+    ///   hold delays; then map-wide sphere rolling or a seat in the
+    ///   gate.
+    /// * MC1 `sub_54F80` (:64300, [`Gen::mob_awake_pass_refs`]):
+    ///   walked = a live class-5 creature that is no body segment
+    ///   (+70 ≠ 120) or a class-10 ball (39/40); no hidden skip; the
+    ///   same `f59` hold and re-arm test.
+    ///
+    /// A record whose byte is nonzero is not asked (the gate already
+    /// admits it). The only records this adds are the blink tick and
+    /// a record entering wake range this tick, one tick before its
+    /// re-arm.
+    pub(crate) fn wake_rearms_next(&self, i: usize) -> bool {
+        let w = &self.wake_inputs.0;
+        let e = &self.ent[i];
+        if (e.f58 & 0xFF) != 0 || e.f59 != 0 {
+            return false;
+        }
+        let ball = if w.mc2 {
+            if e.flags & 0x400 != 0 {
+                return false;
+            }
+            let creature =
+                e.class64 == 5 && e.act_life >= 0 && !matches!(e.tick70, 0xB4 | 0xE8 | 0xEA);
+            let ball = e.class64 == 10 && matches!(e.model65, 39 | 40 | 57);
+            if !creature && !ball || e.flags & 1 != 0 {
+                return false;
+            }
+            ball
+        } else {
+            let creature = e.class64 == 5 && e.act_life >= 0 && e.tick70 != 120;
+            let ball = e.class64 == 10 && matches!(e.model65, 39 | 40);
+            if !creature && !ball {
+                return false;
+            }
+            ball
+        };
+        (ball && w.balls_map_wide)
+            || w.refs
+                .iter()
+                .any(|&(px, py)| (Self::dist2_sq(e.x, e.y, px, py) as i64) < w.gate_sq)
+    }
+}
 
 /// One seat's WALK VIEW — what the walk publishes about a human between
 /// his record reads: the tick-top copy of his pose (`+72/+74/+76`),
@@ -6528,6 +6623,8 @@ impl Gen {
             player_vel: Seats::one(HashSilent((0, 0))),
             mc2_flyers_clear: HashSilent(false),
             skeletons_convert_traders: HashSilent(false),
+            autoaim_wake_blink: HashSilent(false),
+            wake_inputs: HashSilent(WakeInputs::default()),
             human_roll_0x20: Seats::one(HashSilent(0)),
             player_rebound_reg: Seats::one(false),
             player_chain: Seats::one(PlayerChain::default()),
@@ -13871,6 +13968,10 @@ impl Gen {
             player_vel: _,
             mc2_flyers_clear: _,
             skeletons_convert_traders: _,
+            // Both rewritten every tick before any reader (the patch
+            // republish and the wake pre-pass).
+            autoaim_wake_blink: _,
+            wake_inputs: _,
             // A shim for the out-of-pool carpet's @0x20 — see the
             // field doc; every conformance import seeds it outright
             // from the recorded carpet, on the `player_chain`
@@ -16602,6 +16703,79 @@ mod tests {
     /// through the 16-bit map seam, that a follower segment gets no
     /// stamp, that the countdown ticks leave the word alone, and that
     /// an out-of-radius record is never stamped.
+    /// PATCH `autoaim_wake_blink`, MC1 half. A creature parked inside
+    /// the wake gate reads `+58 == 0` for exactly one pass in 17
+    /// (retail: the aim gate drops it that tick); patched, the aim gate
+    /// admits it EVERY tick. And the extension is the wake pass's own
+    /// re-arm predicate, nothing wider: out of radius, an `f59` hold, a
+    /// dead record, a body segment — all stay out.
+    #[test]
+    fn the_aim_gate_closes_the_wake_blink_and_nothing_else_mc1() {
+        let mut g = Gen::new(
+            flat_land(8),
+            synthetic_assets(),
+            1,
+            ChassisParams::MC1,
+            crate::verbs::VerbSet::MC1,
+        );
+        let b = g.spawn_mana_ball(2000, 3000, 0).unwrap();
+        let c = b + 1;
+        g.ent[c].class64 = 5;
+        g.ent[c].model65 = 15;
+        g.ent[c].act_life = 1000;
+        g.ent[c].x = 0;
+        g.ent[c].y = 1000;
+        g.ent[c].f58 = 0;
+        for patched in [false, true] {
+            g.autoaim_wake_blink = HashSilent(patched);
+            let mut blind = Vec::new();
+            for t in 0..34 {
+                let rig_ctx = ctx_at(&mut g, 0, 0, 0);
+                g.mob_awake_pass(&rig_ctx);
+                if !g.aim_awake(c) {
+                    blind.push(t);
+                }
+            }
+            if patched {
+                assert!(blind.is_empty(), "patched: never blind, got {blind:?}");
+            } else {
+                assert_eq!(
+                    blind.len(),
+                    2,
+                    "retail: one blind tick per 17, got {blind:?}"
+                );
+                assert_eq!(blind[1] - blind[0], 17, "the blink period");
+            }
+        }
+        // Drive to a blink tick (byte 0, re-armed next pass) — then
+        // each exclusion, one at a time.
+        g.autoaim_wake_blink = HashSilent(true);
+        while g.ent[c].f58 != 0 {
+            let rig_ctx = ctx_at(&mut g, 0, 0, 0);
+            g.mob_awake_pass(&rig_ctx);
+        }
+        assert!(g.aim_awake(c), "the blink tick is admitted");
+        g.ent[b].f58 = 0;
+        assert!(g.aim_awake(b), "a ball in the gate blinks too");
+        g.autoaim_wake_blink = HashSilent(false);
+        assert!(!g.aim_awake(c), "…and retail drops it");
+        g.autoaim_wake_blink = HashSilent(true);
+        g.ent[c].f59 = 3;
+        assert!(
+            !g.aim_awake(c),
+            "an f59 hold delays the re-arm: still asleep"
+        );
+        g.ent[c].f59 = 0;
+        g.ent[c].act_life = -1;
+        assert!(!g.aim_awake(c), "the pass never walks a dead record");
+        g.ent[c].act_life = 1000;
+        g.ent[c].tick70 = 120;
+        assert!(!g.aim_awake(c), "nor a body segment");
+        g.ent[c].tick70 = 0;
+        g.ent[c].y = 7000;
+        assert!(!g.aim_awake(c), "27 tiles out: genuinely asleep");
+    }
+
     #[test]
     fn the_wake_arm_stamps_the_y_leg_to_the_carpet_in_raw48() {
         let mut g = Gen::new(

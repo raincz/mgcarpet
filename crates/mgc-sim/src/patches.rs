@@ -613,6 +613,41 @@ pub struct WorldPatches {
     /// (the same roll, still on the global watcom stream — one draw
     /// per non-own m57 node, all of them now). Retail: the break.
     pub mc2_fools_mana_skip: bool,
+    /// THE AUTO-AIM WAKE BLINK (both games). Every creature's and
+    /// mana sphere's AWAKE byte (`byte_0x39_57`, our `f58`) is a
+    /// countdown the per-tick wake pre-pass runs 16 → 0 and re-arms
+    /// to 16 only on the NEXT pass (MC1 `sub_54F80` :64300, MC2
+    /// `sub_68C70` EF:55494) — so even a creature hovering right in
+    /// front of the wizard reads 0 for one tick in every 17
+    /// (corpus-certified period: mc1hwl0, 7,571 re-arms). Every
+    /// auto-aim scan gates on that byte's truthiness (MC1 `sub_54520`
+    /// family, MC2 `sub_67CB0` EF:54811/54917/54964/54992), so a
+    /// homing shot launched on the zero tick does not see the
+    /// creature: alone in the cone, it flies straight; with company,
+    /// it locks the next-best candidate. Measured: 5-7% of
+    /// crosshair-locked shots, both games, any fire cadence
+    /// (third-party report via the player, 2026-11-22; ruled
+    /// 2026-11-29). The crosshair blinks off on the same tick.
+    ///
+    /// Patched: an aim scan also admits a record at 0 that the very
+    /// next wake pass RE-ARMS — the exact pre-pass predicate (walked
+    /// by the pass, MC2 not hidden, no `f59` hold, map-wide sphere
+    /// rolling or a human within the 24-tile gate). So only the blink
+    /// tick (and a first wake-range contact, one tick early) is
+    /// admitted; asleep, hidden, held and dead records stay excluded,
+    /// and nothing but the aim scans reads the predicate — the wake
+    /// cycle, the damage intake and every creature brain are
+    /// untouched. Owner-generic (rivals' and creatures' shots too);
+    /// wizard targets never had the gate. Retail: the blink.
+    ///
+    /// ⭐ THE BLINK IS RETAIL'S, CORPUS-PROVEN (2026-11-29): forcing
+    /// this admission on under replay breaks 121 of the 122 takes that
+    /// stay bit-exact without it (every MC2 and MC1/HW take; only
+    /// mc1l0-bigcastle unchanged), the first head almost always a
+    /// fresh class-9 shot's heading / pitch / target lanes — mc2l0
+    /// t=3167: retail's (9,0) keeps its launch bearing 467, the forced
+    /// arm turns to 501. A deviation, not a port fix.
+    pub autoaim_wake_blink: bool,
 }
 
 impl WorldPatches {
@@ -649,6 +684,7 @@ impl WorldPatches {
         mc2_flyers_clear_terrain: false,
         skeletons_convert_traders: false,
         mc2_fools_mana_skip: false,
+        autoaim_wake_blink: false,
     };
 
     /// The pre-option behavior set: what native play hard-wired
@@ -696,5 +732,6 @@ impl WorldPatches {
         mc2_flyers_clear_terrain: false,
         skeletons_convert_traders: false,
         mc2_fools_mana_skip: false,
+        autoaim_wake_blink: false,
     };
 }

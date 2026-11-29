@@ -2511,6 +2511,28 @@ pub fn registry() -> Vec<Spec> {
         Spec {
             domain: Gameplay,
             group: "gameplay · patches",
+            label: "autoaim_wake_blink",
+            class: Patch,
+            key: None,
+            cli: None,
+            cfg_path: "gameplay.patches.autoaim_wake_blink",
+            read: |c| Val::Toggle {
+                on: c.gameplay.patches.autoaim_wake_blink.on(),
+                faithful: false,
+            },
+            desc: "In retail, about one homing spell in seventeen ignores a nearby creature, \
+                   because for that instant the game counts it as asleep. Patched, homing \
+                   spells always see creatures close to you.",
+            ctl: Ctl::Toggle {
+                set: |c, v| {
+                    c.gameplay.patches.autoaim_wake_blink = crate::config::PatchArm::from_on(v)
+                },
+                descs: ["Occasional blind shot", "Always homes (default)"],
+            },
+        },
+        Spec {
+            domain: Gameplay,
+            group: "gameplay · patches",
             label: "mc2_orphan_balloon_reap",
             class: Patch,
             key: None,
@@ -3004,8 +3026,9 @@ mod tests {
         // mc2_flyers_clear_terrain 2026-10-03,
         // mc1_pack_speed_restore 2026-10-10 (the pack-speed ratchet), and
         // skeletons_convert_traders 2026-10-05, and
-        // mc2_fools_mana_skip 2026-11-22.
-        assert_eq!(patches, 30, "all thirty patches ship on");
+        // mc2_fools_mana_skip 2026-11-22, and autoaim_wake_blink
+        // 2026-11-29.
+        assert_eq!(patches, 31, "all thirty-one patches ship on");
     }
 
     #[test]

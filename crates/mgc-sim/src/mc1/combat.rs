@@ -2387,13 +2387,16 @@ impl Gen {
         // the next rebuild (mc1l1 t=4130: the fireball flies straight,
         // f146 = 0). Per-node gates read LIVE: awake (+58) and not
         // the shooter's own (:63995-96) — NO cloak, NO act/state
-        // re-test, NO distance beyond the scorer's own 5120.
+        // re-test, NO distance beyond the scorer's own 5120. The awake
+        // gate (here and in every MC1 aim scan below, the crosshair's
+        // twin included) is [`Gen::aim_awake`] — retail's `+58` test
+        // plus the `autoaim_wake_blink` patch's one-tick extension.
         if let Some(creature_pitch) = creature_pitch {
             for m in 0..20usize {
                 let chain: Vec<u16> = self.mob_chains.visible(m).to_vec();
                 for j in chain {
                     let c = &self.ent[j as usize];
-                    if c.f58 == 0 || c.id24 == own {
+                    if !self.aim_awake(j as usize) || c.id24 == own {
                         continue;
                     }
                     consider(c.x, c.y, c.aim_z(), j, creature_pitch, &mut best);
@@ -2477,7 +2480,7 @@ impl Gen {
                     continue;
                 }
                 let candidate = match c.model65 {
-                    39 | 40 => c.f58 != 0 && c.f144 != own && c.id24 != own,
+                    39 | 40 => self.aim_awake(j) && c.f144 != own && c.id24 != own,
                     45 => c.f144 != own && c.id24 != own,
                     _ => false,
                 };
@@ -2514,7 +2517,7 @@ impl Gen {
                     if c.class64 != 5 || c.model65 != m || c.tick70 == 120 || c.act_life < 0 {
                         continue;
                     }
-                    if c.f58 == 0 || c.id24 == own {
+                    if !self.aim_awake(j) || c.id24 == own {
                         continue;
                     }
                     consider(c.x, c.y, c.aim_z(), j as u16);
@@ -3709,8 +3712,8 @@ impl Gen {
                     continue;
                 }
                 let candidate = match c.model65 {
-                    39 => c.f58 != 0 && (magnet || c.f144 != own),
-                    40 | 45 => !magnet && c.f144 != own && c.f58 != 0,
+                    39 => self.aim_awake(j) && (magnet || c.f144 != own),
+                    40 | 45 => !magnet && c.f144 != own && self.aim_awake(j),
                     _ => false,
                 };
                 if candidate {
@@ -3730,7 +3733,7 @@ impl Gen {
                 if magnet && c.model65 != 39 && no_mc1_magnet_homes_on_graves() {
                     continue;
                 }
-                if c.f58 == 0 || (!magnet && c.f144 == own) {
+                if !self.aim_awake(j) || (!magnet && c.f144 == own) {
                     continue;
                 }
                 consider(c, j, &mut best);
@@ -3746,7 +3749,7 @@ impl Gen {
                         && c.model65 == 45
                         && c.flags & 0x400 == 0
                         && c.f144 != own
-                        && c.f58 != 0
+                        && self.aim_awake(j)
                     {
                         consider(c, j, &mut best);
                     }

@@ -4267,8 +4267,10 @@ impl Gen {
                     // rejected exactly the records the importer hands
                     // over carrying the −6 never-woken sentinel while
                     // admitting the natively-minted 250 that is the
-                    // same byte.
-                    if (e.f58 & 0xFF) == 0 || e.id24 == own {
+                    // same byte. [`Gen::aim_awake`] carries the
+                    // `autoaim_wake_blink` patch's one-tick extension
+                    // (every awake gate in this scan routes through it).
+                    if !self.aim_awake(v) || e.id24 == own {
                         continue;
                     }
                     // ⭐⭐ THE OWN-PARENT ALLIANCE EXEMPTION — the THIRD
@@ -4368,7 +4370,7 @@ impl Gen {
                 // (`word_0x96_150` 237, yaw 248 / pitch 96) where the
                 // guarded port fell through to the 119-units-farther
                 // sphere 227 and bore 250 / 92.
-                if !matches!(e.model65, 39 | 57) || (e.f58 & 0xFF) == 0 {
+                if !matches!(e.model65, 39 | 57) || !self.aim_awake(v) {
                     continue;
                 }
                 let owner_lane = if e.model65 == 57 { e.id24 } else { e.f144 };
@@ -4390,7 +4392,7 @@ impl Gen {
             for c in 0..self.bldg_chain.visible_len() {
                 let v = self.bldg_chain.list[c] as usize;
                 let e = &self.ent[v];
-                if (e.f58 & 0xFF) == 0 || e.f144 == own {
+                if !self.aim_awake(v) || e.f144 == own {
                     continue;
                 }
                 if self
@@ -4439,7 +4441,7 @@ impl Gen {
             for c in 0..self.mob_chains.visible(22).len() {
                 let v = self.mob_chains.visible(22)[c] as usize;
                 let e = &self.ent[v];
-                if (e.f58 & 0xFF) == 0 || e.id24 == own {
+                if !self.aim_awake(v) || e.id24 == own {
                     continue;
                 }
                 let mut j = self.ent[v].f54 as usize;

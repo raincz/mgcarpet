@@ -4593,6 +4593,16 @@ impl Gen {
     /// pose (`refs`, one per seat): a creature wakes off the FIRST seat
     /// inside its gate — one seat is retail's own `playerIndex` read.
     pub(crate) fn mob_awake_pass_refs(&mut self, ctx: &MobCtx, refs: &[(u16, u16)]) {
+        // Echo the pass's inputs for the aim scans' blink test
+        // (`Gen::wake_rearms_next`) — read-only, before any walk.
+        {
+            let w = &mut self.wake_inputs.0;
+            w.mc2 = false;
+            w.refs.clear();
+            w.refs.extend_from_slice(refs);
+            w.gate_sq = self.chassis.awake_gate_sq as i64;
+            w.balls_map_wide = ctx.patches.map_wide_ball_rolling && !ctx.strict;
+        }
         for i in 1..self.ent.len() {
             let e = &self.ent[i];
             let creature = e.class64 == 5 && e.act_life >= 0 && e.tick70 != 120;

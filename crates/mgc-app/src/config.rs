@@ -1374,6 +1374,13 @@ pub struct GameplayPatches {
     /// (default): it skips that sphere and keeps looking. `retail`:
     /// the search ends. MC2 only. Player-ruled 2026-11-22.
     pub mc2_fools_mana_skip: PatchArm,
+    /// Homing spells never lose sight of a nearby creature. Every
+    /// creature's and mana sphere's awake countdown reads zero for one
+    /// tick in seventeen, and a homing shot fired on that tick does not
+    /// see it — it flies straight, or locks something else. `patched`
+    /// (default): a creature the next tick wakes again counts as awake.
+    /// `retail`: the blind tick. Both games. Player-ruled 2026-11-29.
+    pub autoaim_wake_blink: PatchArm,
     /// The arm the SIM half of `ball_owner_recolor` runs, when a
     /// take's policy pins it apart from the player's own (drawing)
     /// choice: `None` = follow the option (native play), `Some` =
@@ -1424,6 +1431,7 @@ impl Default for GameplayPatches {
             mc2_flyers_clear_terrain: PatchArm::Patched,
             skeletons_convert_traders: PatchArm::Patched,
             mc2_fools_mana_skip: PatchArm::Patched,
+            autoaim_wake_blink: PatchArm::Patched,
             owner_recolor_sim_pin: None,
         }
     }
@@ -1464,6 +1472,7 @@ impl GameplayPatches {
             mc2_flyers_clear_terrain: PatchArm::Retail,
             skeletons_convert_traders: PatchArm::Retail,
             mc2_fools_mana_skip: PatchArm::Retail,
+            autoaim_wake_blink: PatchArm::Retail,
             owner_recolor_sim_pin: None,
         }
     }
@@ -1527,6 +1536,7 @@ impl GameplayPatches {
             skeletons_convert_traders: PatchArm::Retail,
             // 2026-11-22; no port take predates it.
             mc2_fools_mana_skip: PatchArm::Retail,
+            autoaim_wake_blink: PatchArm::Retail,
             // Native MC2 freed in-walk from the first port (the sweep
             // landed 2026-09-17), so a legacy take ran the PATCHED arm
             // — `..Self::default()` supplies it.
