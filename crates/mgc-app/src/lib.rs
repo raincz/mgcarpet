@@ -3953,6 +3953,7 @@ impl App {
     /// come up locked.
     fn options_menu(&self) -> menu::MenuState {
         let mut m = menu::MenuState::new(&self.specs);
+        m.advanced = self.cfg.menu.advanced;
         if self.net.is_some() {
             m.pin_session_rules(&self.specs);
         }
@@ -4181,7 +4182,7 @@ impl App {
                 self.pending_suicide = !self.cfg.controls.preferences.disable_suicide_key;
             }
             A::Demolish => self.pending_demolish = true,
-            A::WinLevel => {
+            A::WinLevel if self.cfg.menu.advanced => {
                 self.pending_cheat = Some(mgc_formats::recover::Cheat::WinLevel);
                 self.mini_toast(".. CHEAT: win level");
             }
@@ -4193,6 +4194,15 @@ impl App {
                 }
             }
         }
+    }
+
+    /// The hotkeys behind the menu's advanced switch: the cheats.
+    fn advanced_action(action: keymap::Action) -> bool {
+        use keymap::Action as A;
+        matches!(
+            action,
+            A::DevSpells | A::Invincible | A::Ghost | A::Inert | A::Weightless | A::WinLevel
+        )
     }
 
     /// The modifier set a press carries right now.
@@ -4305,6 +4315,12 @@ impl App {
     /// actions. Returns true when the action was one of them. Live
     /// both in flight and inside the menu.
     fn option_action(&mut self, action: keymap::Action) -> bool {
+        // The cheat keys are ADVANCED (player-ruled 2026-11-30): dead —
+        // swallowed, silently — until the menu's advanced switch is on.
+        // (Their keys are fixed, so nothing else could want them.)
+        if Self::advanced_action(action) && !self.cfg.menu.advanced {
+            return true;
+        }
         // (cfg_path, mutate) pairs keep the apply path shared with the
         // menu via apply_option; the second element is the concise
         // in-game toast ("<Name> on/off" / "Game speed <label>" —
@@ -9912,6 +9928,13 @@ impl ApplicationHandler for App {
                                         st.capture_mod = None;
                                         st.notice = None;
                                     }
+                                    menu::Hit::Advanced => {
+                                        self.cfg.menu.advanced = !self.cfg.menu.advanced;
+                                        let st = self.menu.as_mut().unwrap();
+                                        st.advanced = self.cfg.menu.advanced;
+                                        st.scroll_to(0);
+                                        self.persist_path("menu.advanced");
+                                    }
                                     menu::Hit::KeyReset => {
                                         self.cfg.controls.keymap = keymap::Keymap::default();
                                         self.menu.as_mut().unwrap().notice =
@@ -10724,6 +10747,10 @@ impl ApplicationHandler for App {
                 // dev keys). Same shift-over-option-key placement as
                 // Shift+K: bare C is the crosshair toggle.
                 if act == Some(keymap::Action::WinLevel) {
+                    // Advanced only (see `advanced_action`): swallowed.
+                    if !self.cfg.menu.advanced {
+                        return;
+                    }
                     self.pending_cheat = Some(mgc_formats::recover::Cheat::WinLevel);
                     self.mini_toast(".. CHEAT: win level");
                     return;

@@ -26,6 +26,23 @@ pub enum Domain {
     Gameplay,
 }
 
+/// The ADVANCED option groups (player-ruled 2026-11-30): hidden from
+/// the options menu — and their hotkeys dead — until the menu's
+/// advanced switch (`menu.advanced`) is on. Internals, debugging aids
+/// and power the ordinary player never needs; the CLI and the config
+/// file reach them regardless.
+pub const ADVANCED_GROUPS: &[&str] = &[
+    "render · debug",
+    "gameplay · patches",
+    "gameplay · cheat",
+    "gameplay · sim parameters",
+];
+
+/// Is `group` one of the [`ADVANCED_GROUPS`]?
+pub fn advanced_group(group: &str) -> bool {
+    ADVANCED_GROUPS.contains(&group)
+}
+
 /// Menu tab order + labels.
 pub const DOMAINS: [Domain; 4] = [
     Domain::Render,

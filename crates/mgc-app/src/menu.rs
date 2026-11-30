@@ -44,6 +44,8 @@ const INK_VAL_CHANGED: [f32; 4] = [0.30, 1.0, 0.45, 1.0];
 const INK_LOCKED: [f32; 4] = [0.38, 0.38, 0.40, 1.0];
 /// Group headings: dimmer than everything interactive.
 const INK_HEADING: [f32; 4] = [0.38, 0.40, 0.44, 1.0];
+/// An ADVANCED group's heading: the same dim grey with a red hue.
+const INK_HEADING_ADVANCED: [f32; 4] = [0.62, 0.36, 0.36, 1.0];
 const INK_DESC: [f32; 4] = [0.82, 0.82, 0.78, 1.0];
 const INK_DESC_SEL: [f32; 4] = [0.62, 0.66, 0.72, 1.0];
 const PANEL_BG: [f32; 4] = [0.02, 0.02, 0.04, 0.82];
@@ -75,6 +77,10 @@ pub struct MenuState {
     /// if it is released before any other key (Ctrl for the selector)
     /// — pressed with another key it is that binding's modifier.
     pub capture_mod: Option<winit::keyboard::KeyCode>,
+    /// The advanced switch's state (`menu.advanced`), mirrored from
+    /// the config when the menu opens and on every flip: off hides the
+    /// advanced groups ([`settings::advanced_group`]).
+    pub advanced: bool,
     /// Key section: the last rebind's note ("W was Accelerate"), shown in
     /// the help box until the next capture.
     pub notice: Option<String>,
@@ -93,6 +99,7 @@ impl MenuState {
             capture: None,
             capture_mod: None,
             notice: None,
+            advanced: false,
         }
     }
 
@@ -130,6 +137,7 @@ impl MenuState {
             capture: None,
             capture_mod: None,
             notice: None,
+            advanced: self.advanced,
         }
     }
 
@@ -158,6 +166,8 @@ pub enum Hit {
     KeySlot(Action, usize),
     /// Key section: the reset-to-defaults row.
     KeyReset,
+    /// The advanced switch under the panel's bottom-right corner.
+    Advanced,
 }
 
 /// One VISIBLE laid-out row on the active tab.
@@ -167,6 +177,8 @@ struct Row {
     y: f32,
     /// Heading text (group rows only).
     heading: Option<String>,
+    /// The heading is an ADVANCED group's (red-hued ink).
+    advanced: bool,
     /// Key section: the action this row binds.
     action: Option<Action>,
     /// Key section: the reset-to-defaults row.
@@ -175,7 +187,8 @@ struct Row {
 
 /// One logical row before scrolling.
 enum Logical {
-    Heading(String),
+    /// Heading text, and whether it is an advanced group's.
+    Heading(String, bool),
     Spec(usize),
     Action(Action),
     Reset,
@@ -247,10 +260,10 @@ fn layout(assets: &UiAssets, specs: &[Spec], st: &MenuState, w: f32, h: f32) -> 
         let mut group = "";
         for &a in ACTIONS.iter().filter(|a| !a.fixed()) {
             if a.group() != group {
-                logical.push(Logical::Heading(format!(
-                    "KEYS: {}",
-                    a.group().to_uppercase()
-                )));
+                logical.push(Logical::Heading(
+                    format!("KEYS: {}", a.group().to_uppercase()),
+                    false,
+                ));
                 group = a.group();
             }
             logical.push(Logical::Action(a));
@@ -263,13 +276,17 @@ fn layout(assets: &UiAssets, specs: &[Spec], st: &MenuState, w: f32, h: f32) -> 
         if spec.domain != domain {
             continue;
         }
+        // Advanced groups are not listed at all with the switch off.
+        if !st.advanced && settings::advanced_group(spec.group) {
+            continue;
+        }
         if !keys_done && last_group == KEYS_AFTER && spec.group != KEYS_AFTER {
             keys_block(&mut logical);
             keys_done = true;
         }
         if spec.group != last_group {
             if let Some(head) = heading_text(spec.group) {
-                logical.push(Logical::Heading(head));
+                logical.push(Logical::Heading(head, settings::advanced_group(spec.group)));
             }
             last_group = spec.group;
         }
@@ -288,8 +305,12 @@ fn layout(assets: &UiAssets, specs: &[Spec], st: &MenuState, w: f32, h: f32) -> 
     let mut rows = Vec::new();
     let mut y = top;
     for row in logical.into_iter().skip(scroll).take(capacity) {
+        let mut advanced = false;
         let (spec, heading, action, reset) = match row {
-            Logical::Heading(h) => (None, Some(h), None, false),
+            Logical::Heading(h, adv) => {
+                advanced = adv;
+                (None, Some(h), None, false)
+            }
             Logical::Spec(i) => (Some(i), None, None, false),
             Logical::Action(a) => (None, None, Some(a), false),
             Logical::Reset => (None, None, None, true),
@@ -298,6 +319,7 @@ fn layout(assets: &UiAssets, specs: &[Spec], st: &MenuState, w: f32, h: f32) -> 
             spec,
             y,
             heading,
+            advanced,
             action,
             reset,
         });
@@ -380,6 +402,9 @@ pub fn hit_test(
     cursor: (f32, f32),
 ) -> Hit {
     let l = layout(assets, specs, st, w, h);
+    if inside(advanced_rect(assets, &l), cursor) {
+        return Hit::Advanced;
+    }
     for (i, _) in settings::DOMAINS.iter().enumerate() {
         if inside(tab_rect(&l, i), cursor) {
             return Hit::Tab(i);
@@ -419,6 +444,19 @@ pub fn hit_test(
         }
     }
     Hit::None
+}
+
+/// The advanced switch: a small tab hanging under the panel's
+/// bottom-right corner (clear of the list and the help box).
+fn advanced_rect(assets: &UiAssets, l: &Layout) -> [f32; 4] {
+    let w = (assets.text_width("advanced") * l.fs) + 34.0 * l.s;
+    let h = l.lh * 1.5;
+    [
+        l.panel[0] + l.panel[2] - w,
+        l.panel[1] + l.panel[3] + 2.0 * l.s,
+        w,
+        h,
+    ]
 }
 
 /// Key section: binding slot `slot`'s box within a row. Key rows have no
@@ -619,6 +657,56 @@ pub fn draw(
         quads.push(crate::ui::solid(e, PANEL_EDGE));
     }
 
+    // The advanced switch, hanging under the bottom-right corner.
+    {
+        let r = advanced_rect(assets, &l);
+        quads.push(crate::ui::solid(r, PANEL_BG));
+        for e in [
+            [r[0], r[1] + r[3] - s, r[2], s],
+            [r[0], r[1], s, r[3]],
+            [r[0] + r[2] - s, r[1], s, r[3]],
+        ] {
+            quads.push(crate::ui::solid(e, PANEL_EDGE));
+        }
+        if inside(r, cursor) {
+            quads.push(crate::ui::solid(r, ROW_HOVER_BG));
+        }
+        let on = st.advanced;
+        let ink = if on {
+            INK_HEADING_ADVANCED
+        } else {
+            INK_VAL_DEFAULT
+        };
+        let cy = r[1] + r[3] * 0.5;
+        let (tw, th) = (14.0 * s, 6.0 * s);
+        let tx = r[0] + 6.0 * s;
+        quads.push(crate::ui::solid(
+            [tx, cy - th / 2.0, tw, th],
+            if on {
+                [ink[0], ink[1], ink[2], 0.55]
+            } else {
+                [0.5, 0.5, 0.5, 0.25]
+            },
+        ));
+        let kw = 6.0 * s;
+        quads.push(crate::ui::solid(
+            [
+                if on { tx + tw - kw } else { tx },
+                cy - th / 2.0 - s,
+                kw,
+                th + 2.0 * s,
+            ],
+            ink,
+        ));
+        quads.extend(assets.text_quads(
+            "advanced",
+            tx + tw + 6.0 * s,
+            r[1] + (r[3] - l.lh) / 2.0,
+            ink,
+            fs,
+        ));
+    }
+
     // Tabs.
     for (i, d) in settings::DOMAINS.iter().enumerate() {
         let r = tab_rect(&l, i);
@@ -670,7 +758,12 @@ pub fn draw(
     for row in &l.rows {
         let ty = row.y + (l.row_h - l.lh) / 2.0;
         if let Some(head) = &row.heading {
-            quads.extend(assets.text_quads(head, px + pad, ty, INK_HEADING, fs));
+            let ink = if row.advanced {
+                INK_HEADING_ADVANCED
+            } else {
+                INK_HEADING
+            };
+            quads.extend(assets.text_quads(head, px + pad, ty, ink, fs));
             continue;
         }
         let row_rect = [px, row.y, pw, l.row_h];
@@ -902,6 +995,21 @@ pub fn draw(
             *dy += l.lh;
         }
     };
+    if inside(advanced_rect(assets, &l), cursor) {
+        put(
+            &mut quads,
+            if st.advanced {
+                "Advanced: on. The debug views, the retail-bug patches, the cheats and the \
+                 sim parameters are listed, and the cheat keys work. Click to hide them."
+            } else {
+                "Advanced: off. Click to also list the debug views, the retail-bug patches, \
+                 the cheats and the sim parameters, and to enable the cheat keys."
+            },
+            INK_DESC,
+            &mut dy,
+        );
+        return quads;
+    }
     // The key-map rows' help (CONTROLS tab): a capture's prompt, the
     // hovered action, the reset row — each under the last rebind's
     // note.
@@ -1169,6 +1277,79 @@ mod tests {
             "the key section overflows:\n{}",
             over.join("\n")
         );
+    }
+
+    /// THE ADVANCED SWITCH: off (the default) lists no row of an
+    /// advanced group on any tab; on lists every one of them, under a
+    /// red-hued heading. The switch itself sits under the panel, on
+    /// screen, clear of the help box. Skips without a baked UI bundle.
+    #[test]
+    fn the_advanced_switch_hides_and_shows_the_advanced_groups() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../baked/assets");
+        let Ok(b) = mgc_formats::bundle::Bundle::load(&root.join("mc2-night")) else {
+            eprintln!("skip: no baked mc2-night bundle");
+            return;
+        };
+        let Some((idx, px)) = b.ui_sprites.as_ref() else {
+            return;
+        };
+        let assets = UiAssets::build(
+            idx.clone(),
+            px,
+            &b.palette,
+            b.blend_lut.as_deref(),
+            false,
+            b.font.as_ref().map(|(i, p)| (i, p.as_slice())),
+            b.web_sprites.as_ref().map(|(i, p)| (i, p.as_slice())),
+        );
+        let specs = settings::registry();
+        assert!(!Config::default().menu.advanced, "off by default");
+        let advanced_specs = specs
+            .iter()
+            .filter(|s| settings::advanced_group(s.group))
+            .count();
+        assert!(advanced_specs > 0);
+        for on in [false, true] {
+            let mut st = MenuState::new(&specs);
+            st.advanced = on;
+            let mut listed = 0;
+            for tab in 0..settings::DOMAINS.len() {
+                st.set_tab(tab);
+                let l = layout(&assets, &specs, &st, 1280.0, 40_000.0);
+                for r in &l.rows {
+                    if r.spec
+                        .is_some_and(|i| settings::advanced_group(specs[i].group))
+                    {
+                        listed += 1;
+                    }
+                    if let Some(head) = &r.heading {
+                        let adv = ["DEBUG", "PATCHES", "CHEAT", "SIM PARAMETERS"]
+                            .contains(&head.as_str());
+                        assert_eq!(r.advanced, adv, "{head}: heading ink");
+                    }
+                }
+            }
+            assert_eq!(listed, if on { advanced_specs } else { 0 }, "advanced={on}");
+        }
+        let st = MenuState::new(&specs);
+        let l = layout(&assets, &specs, &st, 1280.0, 960.0);
+        let r = advanced_rect(&assets, &l);
+        assert!(r[1] >= l.panel[1] + l.panel[3], "below the panel");
+        assert!(
+            r[1] + r[3] <= 960.0 && r[0] >= l.panel[0],
+            "on screen, under the panel"
+        );
+        assert!(matches!(
+            hit_test(
+                &assets,
+                &specs,
+                &st,
+                1280.0,
+                960.0,
+                (r[0] + 4.0, r[1] + 4.0)
+            ),
+            Hit::Advanced
+        ));
     }
 
     #[test]

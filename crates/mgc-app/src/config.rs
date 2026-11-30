@@ -63,6 +63,8 @@ pub struct Config {
     /// Play-affecting options: the game speed, fair enhancements,
     /// retail-bug patches, power cheats and the sim parameters.
     pub gameplay: GameplayConfig,
+    /// The options menu's own state (the advanced switch).
+    pub menu: MenuConfig,
     /// Where the original game installs live, for the first-run /
     /// stale-epoch auto-bake (src/bakecheck.rs). Unset = `MGC_GAMEDATA`
     /// or `gamedata/` in the working directory. A system path, outside
@@ -1703,6 +1705,23 @@ impl HudTransparency {
 // ===========================================================================
 
 // ===========================================================================
+// menu — the options menu's own preferences
+// ===========================================================================
+
+/// The options menu's own state.
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MenuConfig {
+    /// The ADVANCED switch (player-ruled 2026-11-30), the menu's
+    /// bottom-right toggle: off (the default) hides the advanced
+    /// option groups — Visuals · Debug, Gameplay · Patches, Cheat and
+    /// Sim parameters (`settings::advanced_group`) — from the menu and
+    /// disables the cheat hotkeys. The command line and the config
+    /// file still set every option either way.
+    pub advanced: bool,
+}
+
+// ===========================================================================
 // two-layer load
 // ===========================================================================
 
@@ -1769,7 +1788,7 @@ fn merge(base: &mut serde_json::Value, overlay: serde_json::Value) {
 /// renamed, retyped or its default changes, so stale generated
 /// baselines regenerate instead of feeding outdated values/shapes
 /// into the merge.
-const DEFAULTS_VERSION: u64 = 52;
+const DEFAULTS_VERSION: u64 = 53;
 
 /// Generate the defaults baseline so every option is spelled out and
 /// discoverable. Regenerates automatically when its `_version` stamp
