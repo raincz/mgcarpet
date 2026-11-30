@@ -25,18 +25,19 @@
 //! Options are grouped first by **domain** (where they act) and, within
 //! a domain, by **class** (how faithful they are). The domains:
 //!
-//! - **`sim`** — feeds the deterministic world model / the state-hash
-//!   goldens. Any non-default here means the run is not a faithful
-//!   fixture. Split into tunable `parameters` and discrete `options`.
 //! - **`render`** — presentation only, never touches the sim.
 //!   `enhancement` = fair visual/info opt-ins; `debug` = dev overlays
 //!   that visualise the real sim (not for normal play).
-//! - **`controls`** — input devices. `preferences` = neutral bindings/
-//!   sensitivity; `models` = the flight-control tiers.
+//! - **`controls`** — input devices. `preferences` = neutral
+//!   sensitivity/axis; `keymap` = the key bindings; `models` = the
+//!   flight-control tiers.
 //! - **`audio`** — banks, voiceover, volumes. All faithful preferences.
-//! - **`gameplay`** — `enhancement` = fair play opt-ins; `cheat` =
-//!   otherwise-impossible power (invulnerability, all spells).
-//! - **`dev`** — pure troubleshooting instruments, never gameplay.
+//! - **`gameplay`** — `options` = the game speed; `enhancement` = fair
+//!   play opt-ins; `patches` = retail-bug fixes; `cheat` =
+//!   otherwise-impossible power (invulnerability, all spells); `sim` =
+//!   the deterministic world model's parameters (the state-hash
+//!   goldens: any non-default means the run is not a faithful fixture).
+//!   The `sim` and `dev` sections folded in here on 2026-11-30.
 //!
 //! ```json
 //! { "render": { "enhancement": { "smooth_shading": true } } }
@@ -53,19 +54,15 @@ pub const DEFAULT_PATH: &str = "mgcarpet.json";
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
-    /// Options that feed the deterministic world model (state-hash
-    /// critical — any non-default here breaks faithful fixtures).
-    pub sim: SimConfig,
     /// Presentation options — never touch the sim.
     pub render: RenderConfig,
     /// Input-device options: bindings, sensitivity, flight-control tiers.
     pub controls: ControlsConfig,
     /// Audio preferences.
     pub audio: AudioConfig,
-    /// Play-affecting options: fair enhancements and power cheats.
+    /// Play-affecting options: the game speed, fair enhancements,
+    /// retail-bug patches, power cheats and the sim parameters.
     pub gameplay: GameplayConfig,
-    /// Development/troubleshooting instruments.
-    pub dev: DevConfig,
     /// Where the original game installs live, for the first-run /
     /// stale-epoch auto-bake (src/bakecheck.rs). Unset = `MGC_GAMEDATA`
     /// or `gamedata/` in the working directory. A system path, outside
@@ -75,27 +72,20 @@ pub struct Config {
 }
 
 // ===========================================================================
-// sim — deterministic world model (fidelity-critical)
+// gameplay · sim parameters — the deterministic world model's knobs
+// (fidelity-critical; the `sim` and `dev` sections until 2026-11-30)
 // ===========================================================================
-
-#[derive(Debug, Default, Clone, Serialize, Deserialize)]
-#[serde(default)]
-pub struct SimConfig {
-    /// Tunable numeric parameters.
-    pub parameters: SimParameters,
-    /// Discrete sim choices.
-    pub options: SimOptions,
-}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
-pub struct SimParameters {
+pub struct GameplaySim {
     /// Entity-pool capacity (G-class — a larger pool carries rosters
     /// the original would have dropped, so a replay taped with it
     /// enlarged is not a faithful fixture; a take pins its own size).
-    /// DELIBERATE DEFAULT **20000** (player-ruled 2026-09-10 after
-    /// extensive testing): retail's 1000-slot pool is the source of
-    /// its overflow bugs and crashes, and it is what keeps several cut
+    /// DELIBERATE DEFAULT **30000** (player-ruled 2026-09-10 at 20000
+    /// after extensive testing; raised 2026-11-30 after a level ran
+    /// out at 20000): retail's 1000-slot pool is the source of its
+    /// overflow bugs and crashes, and it is what keeps several cut
     /// levels from even loading. `None` or `1000` = the per-game
     /// faithful chassis default (`ChassisParams`, 1000 both games).
     /// Also settable for one run with `--pool-slots N` (2..=60000).
@@ -109,21 +99,39 @@ pub struct SimParameters {
     /// damage immediately). Also settable with `--awake-range N`
     /// (0 = off/always awake).
     pub awake_range: Option<u32>,
+    /// Seed the spellbook at level start with the spells a diligent
+    /// player COULD legitimately hold entering this level — the union
+    /// of every spell jar in the campaign levels before this one
+    /// (MC1 only; see `campaign::plausible_spellbook`). Unlike
+    /// `gameplay.cheat.dev_spells` this respects the campaign's spell
+    /// economy (it never grants a spell the campaign couldn't have
+    /// delivered yet), so bugs found while playtesting an individual
+    /// level are real. G-class playtest instrument — NOT campaign
+    /// state; a level so launched is not a faithful fixture. Grants on
+    /// top of whatever the world already gave (starting spells etc.).
+    pub plausible_spellbook: bool,
 }
 
-impl Default for SimParameters {
+impl Default for GameplaySim {
     fn default() -> Self {
         Self {
-            entity_pool_size: Some(20_000),
+            entity_pool_size: Some(30_000),
             awake_range: None,
+            // ON (player-ruled 2026-11-30): a single level launched on
+            // its own starts with the spells the campaign would have
+            // given by then. Campaigns switch it off (their real
+            // carry replaces it), replays take it only from an
+            // explicit flag, and netplay sessions run it off
+            // (`rules::session`).
+            plausible_spellbook: true,
         }
     }
 }
 
-/// Discrete sim options.
+/// The gameplay options (the top of the GAMEPLAY tab).
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 #[serde(default)]
-pub struct SimOptions {
+pub struct GameplayOptions {
     /// Game speed — the retail F3 option. Retail implements it as a
     /// sim-step multiplier (the entity-update tick runs N times per
     /// rendered frame: remc1 :41672, remc2 EF:31800); our fixed-Hz
@@ -1043,6 +1051,8 @@ impl MusicArrangement {
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct GameplayConfig {
+    /// The game speed (the retail F3 option).
+    pub options: GameplayOptions,
     /// Fair play opt-ins (still authentic-legal — no impossible power).
     pub enhancement: GameplayEnhancement,
     /// Retail-bug patches: things retail messes up that the port can
@@ -1054,6 +1064,10 @@ pub struct GameplayConfig {
     /// Cheats: otherwise-impossible power. Any of these on = a
     /// non-canonical run.
     pub cheat: GameplayCheat,
+    /// The sim parameters (the pool, the wake radius, the plausible
+    /// spellbook) — state-hash critical, any non-default breaks
+    /// faithful fixtures.
+    pub sim: GameplaySim,
 }
 
 /// One retail-bug patch's arm. `retail` = the shipped bug, bug for
@@ -1688,22 +1702,6 @@ impl HudTransparency {
 // dev — troubleshooting instruments
 // ===========================================================================
 
-#[derive(Debug, Default, Clone, Serialize, Deserialize)]
-#[serde(default)]
-pub struct DevConfig {
-    /// Seed the spellbook at level start with the spells a diligent
-    /// player COULD legitimately hold entering this level — the union
-    /// of every spell jar in the campaign levels before this one
-    /// (MC1 only; see `campaign::plausible_spellbook`). Unlike
-    /// `gameplay.cheat.dev_spells` this respects the campaign's spell
-    /// economy (it never grants a spell the campaign couldn't have
-    /// delivered yet), so bugs found while playtesting an individual
-    /// level are real. G-class playtest instrument — NOT campaign
-    /// state; a level so launched is not a faithful fixture. Grants on
-    /// top of whatever the world already gave (starting spells etc.).
-    pub plausible_spellbook: bool,
-}
-
 // ===========================================================================
 // two-layer load
 // ===========================================================================
@@ -1771,7 +1769,7 @@ fn merge(base: &mut serde_json::Value, overlay: serde_json::Value) {
 /// renamed, retyped or its default changes, so stale generated
 /// baselines regenerate instead of feeding outdated values/shapes
 /// into the merge.
-const DEFAULTS_VERSION: u64 = 50;
+const DEFAULTS_VERSION: u64 = 52;
 
 /// Generate the defaults baseline so every option is spelled out and
 /// discoverable. Regenerates automatically when its `_version` stamp
@@ -1798,7 +1796,7 @@ fn ensure_defaults(path: &Path) -> Result<(), String> {
             serde_json::Value::String(
                 "The default baseline — authentic values except the deliberate \
                  defaults: fog_distance 50 (faithful 20), \
-                 hud_transparency off, entity_pool_size 20000 (faithful 1000). \
+                 hud_transparency off, entity_pool_size 30000 (faithful 1000). \
                  Generated by mgcarpet; regenerated \
                  automatically when the option schema changes (_version). \
                  Put your overrides in mgcarpet.json with the same structure."
@@ -1937,7 +1935,7 @@ mod tests {
         );
         assert!(!c.controls.preferences.fly_assistant.on());
         assert!(c.audio.subtitles.on());
-        assert_eq!(c.sim.options.game_speed, GameSpeed::Normal);
+        assert_eq!(c.gameplay.options.game_speed, GameSpeed::Normal);
         // The stops table brackets the default and the faithful value.
         assert!(FOG_STOPS.iter().any(|&(v, _)| v == 20));
         assert!(FOG_STOPS.iter().any(|&(v, _)| v == 90));

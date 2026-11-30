@@ -413,7 +413,7 @@ impl Action {
         Some(match cfg_path {
             "audio.sound" => Action::Sound,
             "audio.music" => Action::Music,
-            "sim.options.game_speed" => Action::GameSpeed,
+            "gameplay.options.game_speed" => Action::GameSpeed,
             "render.preference.reflections" => Action::Reflections,
             "render.preference.sky" => Action::Sky,
             "gameplay.cheat.dev_spells" => Action::DevSpells,

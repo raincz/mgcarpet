@@ -214,8 +214,10 @@ The session rules are one table, `rules::PINS` (`crates/mgc-app/src/rules.rs`):
 the host's values for those config paths travel in the Welcome and every
 peer plays by them.
 
-- **Sync** (the worlds fork without it): `sim` (incl. game speed),
-  `gameplay.patches`, `gameplay.cheat`, `dev.plausible_spellbook`.
+- **Sync** (the worlds fork without it): `gameplay.options` (the game
+  speed), `gameplay.sim` (the pool, the wake radius, the plausible
+  spellbook), `gameplay.patches`, `gameplay.cheat`. (Until 2026-11-30
+  these were the `sim` and `dev` sections.)
 - **Fair** (shows one seat more than another): fog distance, rival tags,
   owned buildings + jar spells on the map, map extent fog, beyond-sight
   areas, creature health bars, autoaim hints, trigger-area overlay.

@@ -34,10 +34,13 @@ pub enum Pin {
 
 /// The pinned config paths. A path covers its whole subtree.
 pub const PINS: &[(&str, Pin)] = &[
-    ("sim", Pin::Sync),
+    // The game speed and the sim parameters (the pool, the wake
+    // radius, the plausible spellbook) — the `sim`/`dev` sections
+    // until 2026-11-30.
+    ("gameplay.options", Pin::Sync),
+    ("gameplay.sim", Pin::Sync),
     ("gameplay.patches", Pin::Sync),
     ("gameplay.cheat", Pin::Sync),
-    ("dev.plausible_spellbook", Pin::Sync),
     ("render.preference.fog_distance", Pin::Fair),
     ("render.preference.rival_tags", Pin::Fair),
     ("render.enhancement.map_owned_buildings", Pin::Fair),
@@ -73,7 +76,13 @@ fn covers(p: &str, path: &str) -> bool {
 /// The session's rules from the host's config: every pin at its
 /// default, the [`HOST_CHOSEN`] ones at the host's values.
 pub fn session(host: &Config) -> Value {
-    let mut rules = collect(&Config::default());
+    // The plausible spellbook is a SINGLE-PLAYER default: on a lobby
+    // level (no campaign before it) it would hand every wizard the
+    // whole campaign's spells. A session runs it off, as before it
+    // became the default (2026-11-30).
+    let mut base = Config::default();
+    base.gameplay.sim.plausible_spellbook = false;
+    let mut rules = collect(&base);
     let theirs = collect(host);
     for p in HOST_CHOSEN {
         rules[*p] = theirs[*p].clone();
@@ -147,7 +156,7 @@ mod tests {
 
     #[test]
     fn a_pin_covers_its_subtree_only() {
-        assert_eq!(pin_of("sim.options.game_speed"), Some(Pin::Sync));
+        assert_eq!(pin_of("gameplay.options.game_speed"), Some(Pin::Sync));
         assert_eq!(pin_of("gameplay.patches.no_spell_loss"), Some(Pin::Sync));
         assert_eq!(pin_of("render.preference.fog_distance"), Some(Pin::Fair));
         assert_eq!(pin_of("render.preference.fog_distance_x"), None);

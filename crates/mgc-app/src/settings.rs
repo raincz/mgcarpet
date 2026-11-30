@@ -20,22 +20,18 @@ use mgc_sim::ids::GameId;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Domain {
-    Sim,
     Render,
     Controls,
     Audio,
     Gameplay,
-    Dev,
 }
 
 /// Menu tab order + labels.
-pub const DOMAINS: [Domain; 6] = [
-    Domain::Sim,
+pub const DOMAINS: [Domain; 4] = [
     Domain::Render,
     Domain::Controls,
     Domain::Audio,
     Domain::Gameplay,
-    Domain::Dev,
 ];
 
 impl Domain {
@@ -43,12 +39,10 @@ impl Domain {
     /// names (`render.*` shows as VISUALS — player ruling 2026-09-25).
     pub fn title(self) -> &'static str {
         match self {
-            Domain::Sim => "SIM",
             Domain::Render => "VISUALS",
             Domain::Controls => "CONTROLS",
             Domain::Audio => "AUDIO",
             Domain::Gameplay => "GAMEPLAY",
-            Domain::Dev => "DEV",
         }
     }
 }
@@ -65,8 +59,6 @@ pub enum Class {
     Debug,
     /// Otherwise-impossible power (invulnerability, all spells).
     Cheat,
-    /// Troubleshooting instrument that alters the run itself.
-    Instrument,
     /// A retail-bug patch: one deliberate upstream bugfix with BOTH
     /// arms implemented (faithful = the retail arm). Counted apart in
     /// the rollup — a patched run is still the intended default
@@ -100,7 +92,7 @@ impl Class {
         match self {
             Class::Preference | Class::Patch => Fidelity::Faithful,
             Class::Enhancement | Class::Debug => Fidelity::Enhanced,
-            Class::Cheat | Class::Instrument => Fidelity::Modified,
+            Class::Cheat => Fidelity::Modified,
         }
     }
 }
@@ -124,10 +116,12 @@ pub enum Val {
         faithful: &'static str,
     },
     /// An optional override (e.g. entity pool): `None` = the faithful
-    /// per-game default described by `faithful`.
+    /// per-game default described by `faithful`, displayed as `unset`
+    /// (the value itself — "24 tiles" — not a bare "default").
     Override {
         val: Option<String>,
         faithful: &'static str,
+        unset: &'static str,
     },
 }
 
@@ -150,11 +144,11 @@ impl Val {
                 variants.get(*cur).copied().unwrap_or("?").to_string()
             }
             Val::Scalar { text, .. } => text.clone(),
-            // The hint column already spells out the faithful default,
-            // so don't repeat it here.
-            Val::Override { val, .. } => match val {
+            // Unset shows the value it stands for (player 2026-11-30:
+            // "default" told nobody the number).
+            Val::Override { val, unset, .. } => match val {
                 Some(v) => v.clone(),
-                None => "default".into(),
+                None => (*unset).into(),
             },
         }
     }
@@ -255,9 +249,9 @@ impl Spec {
     /// the registry literals stay uncluttered.
     pub fn mutability(&self) -> Mutability {
         match self.cfg_path {
-            "sim.parameters.entity_pool_size"
-            | "sim.parameters.awake_range"
-            | "dev.plausible_spellbook" => Mutability::Startup,
+            "gameplay.sim.entity_pool_size"
+            | "gameplay.sim.awake_range"
+            | "gameplay.sim.plausible_spellbook" => Mutability::Startup,
             // Switching the music arrangement means reloading the
             // baked track set — no cheap re-apply path.
             "audio.arrangement" => Mutability::Startup,
@@ -273,7 +267,7 @@ impl Spec {
     ///
     /// [`mutability`]: Spec::mutability
     pub fn persists(&self) -> bool {
-        self.cfg_path != "sim.options.game_speed"
+        self.cfg_path != "gameplay.options.game_speed"
     }
 
     /// The trailing `[key T | --flag | cfg.path]` toggle comment.
@@ -562,90 +556,6 @@ pub fn registry() -> Vec<Spec> {
     use Class::*;
     use Domain::*;
     vec![
-        // ---- sim · parameters -------------------------------------------
-        Spec {
-            domain: Sim,
-            group: "sim · parameters",
-            label: "entity_pool_size",
-            // Enhancement, not Cheat, since the 20000 default landed
-            // (player-ruled 2026-09-10): a bigger pool grants no
-            // impossible power, it only stops the world shedding
-            // things — but it IS a deviation from retail, so a stock
-            // run rolls up ENHANCED, never FAITHFUL.
-            class: Enhancement,
-            key: None,
-            cli: Some("--pool-slots N"),
-            cfg_path: "sim.parameters.entity_pool_size",
-            read: |c| Val::Override {
-                val: c.sim.parameters.entity_pool_size.map(|n| n.to_string()),
-                faithful: "per-game default 1000",
-            },
-            desc: "Sets how many things the world can hold at once. Retail Magic Carpet used 1000. \
-                   The default is 20000. Can only be changed on the command line or in the config \
-                   file.",
-            ctl: Ctl::ReadOnly,
-        },
-        Spec {
-            domain: Sim,
-            group: "sim · parameters",
-            label: "awake_range",
-            class: Cheat,
-            key: None,
-            cli: Some("--awake-range TILES"),
-            cfg_path: "sim.parameters.awake_range",
-            read: |c| Val::Override {
-                val: c.sim.parameters.awake_range.map(|n| {
-                    if n == 0 {
-                        "off (always awake)".to_string()
-                    } else {
-                        format!("{n} tiles")
-                    }
-                }),
-                faithful: "24 tiles (both retail engines)",
-            },
-            desc: "Sets how close to you creatures stay active, in tiles. Sleeping creatures skip \
-                   some behaviour, even dying when out of health. Retail uses 24. 0 keeps \
-                   everything awake. Command line or config file only.",
-            ctl: Ctl::ReadOnly,
-        },
-        // ---- sim · options ----------------------------------------------
-        Spec {
-            domain: Sim,
-            group: "sim · options",
-            label: "game_speed",
-            class: Preference,
-            key: Some("F3"),
-            cli: None,
-            cfg_path: "sim.options.game_speed",
-            read: |c| Val::Choice {
-                cur: match c.sim.options.game_speed {
-                    crate::config::GameSpeed::Slow => 0,
-                    crate::config::GameSpeed::Normal => 1,
-                    crate::config::GameSpeed::Fast => 2,
-                    crate::config::GameSpeed::VeryFast => 3,
-                },
-                faithful: 1,
-                variants: &["slow", "normal", "fast", "very-fast"],
-            },
-            desc: "Sets how fast the game runs. Everything moves, fights and recovers at this \
-                   pace. Resets to normal at the start of every level.",
-            ctl: Ctl::Choice {
-                set: |c, i| {
-                    c.sim.options.game_speed = match i {
-                        0 => crate::config::GameSpeed::Slow,
-                        1 => crate::config::GameSpeed::Normal,
-                        2 => crate::config::GameSpeed::Fast,
-                        _ => crate::config::GameSpeed::VeryFast,
-                    }
-                },
-                descs: &[
-                    "Half speed",
-                    "The normal pace",
-                    "Four times faster, retail's Fast",
-                    "Retail's top speed: 16x in Magic Carpet, 8x in Magic Carpet 2",
-                ],
-            },
-        },
         // ---- render · preset --------------------------------------------
         Spec {
             domain: Render,
@@ -1942,6 +1852,44 @@ pub fn registry() -> Vec<Spec> {
                 descs: ["No narration text", "Narration shown as text (default)"],
             },
         },
+        // ---- gameplay · options -----------------------------------------
+        Spec {
+            domain: Gameplay,
+            group: "gameplay · options",
+            label: "game_speed",
+            class: Preference,
+            key: Some("F3"),
+            cli: None,
+            cfg_path: "gameplay.options.game_speed",
+            read: |c| Val::Choice {
+                cur: match c.gameplay.options.game_speed {
+                    crate::config::GameSpeed::Slow => 0,
+                    crate::config::GameSpeed::Normal => 1,
+                    crate::config::GameSpeed::Fast => 2,
+                    crate::config::GameSpeed::VeryFast => 3,
+                },
+                faithful: 1,
+                variants: &["slow", "normal", "fast", "very-fast"],
+            },
+            desc: "Sets how fast the game runs. Everything moves, fights and recovers at this \
+                   pace. Resets to normal at the start of every level.",
+            ctl: Ctl::Choice {
+                set: |c, i| {
+                    c.gameplay.options.game_speed = match i {
+                        0 => crate::config::GameSpeed::Slow,
+                        1 => crate::config::GameSpeed::Normal,
+                        2 => crate::config::GameSpeed::Fast,
+                        _ => crate::config::GameSpeed::VeryFast,
+                    }
+                },
+                descs: &[
+                    "Half speed",
+                    "The normal pace",
+                    "Four times faster, retail's Fast",
+                    "Retail's top speed: 16x in Magic Carpet, 8x in Magic Carpet 2",
+                ],
+            },
+        },
         // ---- gameplay · enhancement -------------------------------------
         Spec {
             domain: Gameplay,
@@ -2805,20 +2753,70 @@ pub fn registry() -> Vec<Spec> {
                 ],
             },
         },
-        // ---- dev --------------------------------------------------------
+        // ---- gameplay · sim parameters ----------------------------------
         Spec {
-            domain: Dev,
-            group: "dev",
+            domain: Gameplay,
+            group: "gameplay · sim parameters",
+            label: "entity_pool_size",
+            // Enhancement, not Cheat, since the enlarged default landed (20000, 30000 from 2026-11-30)
+            // (player-ruled 2026-09-10): a bigger pool grants no
+            // impossible power, it only stops the world shedding
+            // things — but it IS a deviation from retail, so a stock
+            // run rolls up ENHANCED, never FAITHFUL.
+            class: Enhancement,
+            key: None,
+            cli: Some("--pool-slots N"),
+            cfg_path: "gameplay.sim.entity_pool_size",
+            read: |c| Val::Override {
+                val: c.gameplay.sim.entity_pool_size.map(|n| n.to_string()),
+                faithful: "per-game default 1000",
+                unset: "1000",
+            },
+            desc: "Sets how many things the world can hold at once. Retail Magic Carpet used 1000. \
+                   The default is 30000. Can only be changed on the command line or in the config \
+                   file.",
+            ctl: Ctl::ReadOnly,
+        },
+        Spec {
+            domain: Gameplay,
+            group: "gameplay · sim parameters",
+            label: "awake_range",
+            class: Cheat,
+            key: None,
+            cli: Some("--awake-range TILES"),
+            cfg_path: "gameplay.sim.awake_range",
+            read: |c| Val::Override {
+                val: c.gameplay.sim.awake_range.map(|n| {
+                    if n == 0 {
+                        "off (always awake)".to_string()
+                    } else {
+                        format!("{n} tiles")
+                    }
+                }),
+                faithful: "24 tiles (both retail engines)",
+                unset: "24 tiles",
+            },
+            desc: "Sets how close to you creatures stay active, in tiles. Sleeping creatures skip \
+                   some behaviour, even dying when out of health. Retail uses 24. 0 keeps \
+                   everything awake. Command line or config file only.",
+            ctl: Ctl::ReadOnly,
+        },
+        Spec {
+            domain: Gameplay,
+            group: "gameplay · sim parameters",
             label: "plausible_spellbook",
-            class: Instrument,
+            // Enhancement (was the lone Instrument) since it became the default
+            // (player-ruled 2026-11-30): it grants only what the
+            // campaign would have, so a stock run stays ENHANCED.
+            class: Enhancement,
             key: None,
             cli: Some("--plausible-spellbook"),
-            cfg_path: "dev.plausible_spellbook",
-            read: toggle!(c => dev.plausible_spellbook),
+            cfg_path: "gameplay.sim.plausible_spellbook",
+            read: toggle!(c => gameplay.sim.plausible_spellbook),
             desc: "Starts each Magic Carpet level with the spells a careful player could have \
                    collected by then.",
             ctl: Ctl::Toggle {
-                set: |c, v| c.dev.plausible_spellbook = v,
+                set: |c, v| c.gameplay.sim.plausible_spellbook = v,
                 descs: [
                     "Only the spells the level gives you",
                     "The spells you would have by now",
@@ -2933,8 +2931,9 @@ mod tests {
     #[test]
     fn stock_run_is_enhanced_only_by_the_pool_and_the_presets() {
         // A stock run is ENHANCED, with no cheats, and every
-        // enhancement it carries is either the 20000-slot entity pool
-        // (player-ruled 2026-09-10; retail 1000) or a member of an
+        // enhancement it carries is the enlarged entity pool
+        // (player-ruled 2026-09-10; retail 1000), the plausible
+        // spellbook (default on 2026-11-30), or a member of an
         // Enhanced preset (player-ruled 2026-09-25: the defaults ARE
         // the Enhanced presets). The retail pool plus the Classic
         // presets rolls up FAITHFUL.
@@ -2946,7 +2945,8 @@ mod tests {
             let deviates = (spec.read)(&Config::default()).deviates();
             if deviates && spec.class.fidelity() == Fidelity::Enhanced {
                 assert!(
-                    spec.cfg_path == "sim.parameters.entity_pool_size"
+                    spec.cfg_path == "gameplay.sim.entity_pool_size"
+                        || spec.cfg_path == "gameplay.sim.plausible_spellbook"
                         || PRESET_GROUPS
                             .iter()
                             .any(|g| g.members.contains(&spec.cfg_path)),
@@ -2956,7 +2956,8 @@ mod tests {
             }
         }
         let mut retail_pool = Config::default();
-        retail_pool.sim.parameters.entity_pool_size = None;
+        retail_pool.gameplay.sim.entity_pool_size = None;
+        retail_pool.gameplay.sim.plausible_spellbook = false;
         for g in PRESET_GROUPS {
             (g.apply)(&mut retail_pool, Preset::Classic);
         }

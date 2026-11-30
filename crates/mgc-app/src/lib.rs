@@ -3223,8 +3223,8 @@ impl App {
                             level,
                             thrust,
                             altitude,
-                            cfg.sim.parameters.entity_pool_size.map(|n| n as usize),
-                            cfg.sim.parameters.awake_range,
+                            cfg.gameplay.sim.entity_pool_size.map(|n| n as usize),
+                            cfg.gameplay.sim.awake_range,
                             // The pin is NOT import-only bookkeeping:
                             // it is every lane a snapshot deliberately
                             // skips, and a live session has real values
@@ -3271,8 +3271,8 @@ impl App {
         }
         let path = self.record_path.clone().expect("checked");
         let (pool, awake) = (
-            self.cfg.sim.parameters.entity_pool_size.map(|n| n as usize),
-            self.cfg.sim.parameters.awake_range,
+            self.cfg.gameplay.sim.entity_pool_size.map(|n| n as usize),
+            self.cfg.gameplay.sim.awake_range,
         );
         let Some(sess) = self.session.as_deref() else {
             return;
@@ -4348,11 +4348,11 @@ impl App {
             // Game speed (retail F3; MC1 cycles its three levels —
             // ours adds slow).
             keymap::Action::GameSpeed => {
-                self.cfg.sim.options.game_speed = self.cfg.sim.options.game_speed.cycle();
-                let speed = self.cfg.sim.options.game_speed;
+                self.cfg.gameplay.options.game_speed = self.cfg.gameplay.options.game_speed.cycle();
+                let speed = self.cfg.gameplay.options.game_speed;
                 println!("game speed: {}", speed.label());
                 (
-                    "sim.options.game_speed",
+                    "gameplay.options.game_speed",
                     format!("Game speed {}", speed.toast_label()),
                 )
             }
@@ -4708,7 +4708,7 @@ impl App {
             self.prev_owned = [false; 26];
             // A restart is a level entry — the situational sim speed
             // resets with the rest (mirrors `install_level`).
-            self.cfg.sim.options.game_speed = config::GameSpeed::Normal;
+            self.cfg.gameplay.options.game_speed = config::GameSpeed::Normal;
             apply_instruments(
                 &mut w,
                 self.cfg.gameplay.cheat.dev_spells,
@@ -5305,7 +5305,7 @@ impl App {
         // runs at 4x), not a standing preference — every level opens
         // at the authentic pace. Session-only by the same token: the
         // menu never persists it (`Spec::persists`).
-        self.cfg.sim.options.game_speed = config::GameSpeed::Normal;
+        self.cfg.gameplay.options.game_speed = config::GameSpeed::Normal;
         // Renderer: the same upload block `resumed` runs at startup.
         let sess = sess_ref!(self);
         let overlay = map_overlay(&sess.level, &self.cfg);
@@ -7276,7 +7276,7 @@ impl App {
         println!("launcher: starting the {} campaign", id.tag());
         // The campaign carry replaces the instrument (as at a
         // `--campaign` boot).
-        self.cfg.dev.plausible_spellbook = false;
+        self.cfg.gameplay.sim.plausible_spellbook = false;
         self.campaign = Some(run);
         self.launcher = None;
         let is_mc2 = self.is_mc2();
@@ -7978,7 +7978,12 @@ impl App {
         // EF:31800); our fixed-Hz accumulator expresses the
         // same multiplier by scaling wall time. Every tick is
         // bit-identical — only the pacing changes.
-        let speed = self.cfg.sim.options.game_speed.multiplier(self.is_mc2());
+        let speed = self
+            .cfg
+            .gameplay
+            .options
+            .game_speed
+            .multiplier(self.is_mc2());
         // Under `--film` the plan SETS the accumulator (a filmed frame
         // is always 1/rate of a turn, whatever the game speed; a seek
         // is a burst of whole turns), and lifts the per-frame tick
@@ -13338,7 +13343,7 @@ pub fn game_main(event_loop: Option<EventLoop<()>>) -> std::process::ExitCode {
         cfg.gameplay.cheat.weightless = v;
     }
     if let Some(v) = args.plausible_spellbook {
-        cfg.dev.plausible_spellbook = v;
+        cfg.gameplay.sim.plausible_spellbook = v;
     }
     // The entity pool is an OFFLINE parameter: CLI wins over config, and
     // the effective value is reflected back for the summary. The config
@@ -13346,18 +13351,18 @@ pub fn game_main(event_loop: Option<EventLoop<()>>) -> std::process::ExitCode {
     // and an unvalidated 70000 would silently truncate the free stack.
     let pool_slots = args
         .pool_slots
-        .or(cfg.sim.parameters.entity_pool_size.map(|n| n as usize));
+        .or(cfg.gameplay.sim.entity_pool_size.map(|n| n as usize));
     if let Some(n) = pool_slots
         && !(2..=60000).contains(&n)
     {
-        eprintln!("error: sim.parameters.entity_pool_size must be in 2..=60000 (slots are u16)");
+        eprintln!("error: gameplay.sim.entity_pool_size must be in 2..=60000 (slots are u16)");
         return std::process::ExitCode::FAILURE;
     }
-    cfg.sim.parameters.entity_pool_size = pool_slots.map(|n| n as u32);
+    cfg.gameplay.sim.entity_pool_size = pool_slots.map(|n| n as u32);
     // Same offline pattern for the wake radius: CLI wins over config,
     // effective value reflected back for the summary.
-    let awake_range = args.awake_range.or(cfg.sim.parameters.awake_range);
-    cfg.sim.parameters.awake_range = awake_range;
+    let awake_range = args.awake_range.or(cfg.gameplay.sim.awake_range);
+    cfg.gameplay.sim.awake_range = awake_range;
 
     // Campaign mode: open (or start) the slot's retail-format save
     // and route the launch to the campaign's current level. The
@@ -13400,9 +13405,9 @@ pub fn game_main(event_loop: Option<EventLoop<()>>) -> std::process::ExitCode {
                 return std::process::ExitCode::FAILURE;
             }
         }
-        if cfg.dev.plausible_spellbook {
+        if cfg.gameplay.sim.plausible_spellbook {
             println!("campaign: plausible_spellbook off — the real campaign carry replaces it");
-            cfg.dev.plausible_spellbook = false;
+            cfg.gameplay.sim.plausible_spellbook = false;
         }
         if args.set_spellbook.is_some() {
             println!("campaign: set-spellbook ignored — the real campaign carry replaces it");
@@ -13469,7 +13474,7 @@ pub fn game_main(event_loop: Option<EventLoop<()>>) -> std::process::ExitCode {
         // recorded under the instrument stored its acq list nowhere,
         // so replaying it needs the same grants re-run at world init;
         // the explicit flag is that re-run.
-        cfg.dev.plausible_spellbook = args.plausible_spellbook == Some(true);
+        cfg.gameplay.sim.plausible_spellbook = args.plausible_spellbook == Some(true);
         // The offline chassis params come FROM THE TAKE, not from this
         // run's CLI/config — the take's embedded start snapshot opens
         // its identity block with `chassis.pool_slots` and
@@ -13480,11 +13485,11 @@ pub fn game_main(event_loop: Option<EventLoop<()>>) -> std::process::ExitCode {
         // carries no port closure and pins the faithful defaults;
         // a port take from before these keys existed reads None, which
         // is the same faithful default it was recorded under.
-        cfg.sim.parameters.entity_pool_size = file
+        cfg.gameplay.sim.entity_pool_size = file
             .sim_pool_slots
             .filter(|_| file.source == replay::ReplaySource::Port)
             .map(|n| n as u32);
-        cfg.sim.parameters.awake_range = file
+        cfg.gameplay.sim.awake_range = file
             .sim_awake_range
             .filter(|_| file.source == replay::ReplaySource::Port);
         // The retail-bug patches pin to the take's recorded policy:
@@ -13558,12 +13563,12 @@ pub fn game_main(event_loop: Option<EventLoop<()>>) -> std::process::ExitCode {
     // built at the recorded size and the start snapshot applies (and
     // after a netplay join adopted the host's).
     let pool_slots = if replay_boot.is_some() || net_link.is_some() {
-        cfg.sim.parameters.entity_pool_size.map(|n| n as usize)
+        cfg.gameplay.sim.entity_pool_size.map(|n| n as usize)
     } else {
         pool_slots
     };
     let awake_range = if replay_boot.is_some() || net_link.is_some() {
-        cfg.sim.parameters.awake_range
+        cfg.gameplay.sim.awake_range
     } else {
         awake_range
     };
@@ -13600,12 +13605,12 @@ pub fn game_main(event_loop: Option<EventLoop<()>>) -> std::process::ExitCode {
     // plausible instrument (an explicit set beats an inferred one).
     let book_seed = match &args.set_spellbook {
         Some(ids) => {
-            if cfg.dev.plausible_spellbook {
+            if cfg.gameplay.sim.plausible_spellbook {
                 println!("set-spellbook: overrides --plausible-spellbook");
             }
             SpellbookSeed::Set(ids.clone())
         }
-        None if cfg.dev.plausible_spellbook => SpellbookSeed::Plausible,
+        None if cfg.gameplay.sim.plausible_spellbook => SpellbookSeed::Plausible,
         None => SpellbookSeed::Level,
     };
     let mut boot_level = if (campaign_run.is_some() && !headless) || launcher {
@@ -14819,7 +14824,7 @@ fn net_level(
     tileset: Option<u8>,
     terrain_features: bool,
 ) -> Result<LoadedLevel, String> {
-    let seed = if cfg.dev.plausible_spellbook {
+    let seed = if cfg.gameplay.sim.plausible_spellbook {
         SpellbookSeed::Plausible
     } else {
         SpellbookSeed::Level
@@ -14830,8 +14835,8 @@ fn net_level(
         terrain_features,
         &seed,
         &[],
-        cfg.sim.parameters.entity_pool_size.map(|n| n as usize),
-        cfg.sim.parameters.awake_range,
+        cfg.gameplay.sim.entity_pool_size.map(|n| n as usize),
+        cfg.gameplay.sim.awake_range,
         false,
         &game.seats,
         Some(game.ai),
@@ -15618,7 +15623,13 @@ mod net_lockstep_tests {
         let mut hashes = vec![Vec::new(); n];
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
         let mut banished_at = vec![None; n];
-        while (0..n).any(|k| peers[k].is_some() && stepped[k] < TICKS) {
+        // A peer is done at TICKS, or once the server has ENDED the game
+        // and no turn is left to take: a scripted fight can legitimately
+        // be won early (the 30000-slot pool, 2026-11-30, has an MC1
+        // session end at ~830 ticks), and a stall is then the server
+        // being finished, not the lockstep hanging.
+        let mut over = vec![false; n];
+        while (0..n).any(|k| peers[k].is_some() && stepped[k] < TICKS && !over[k]) {
             assert!(std::time::Instant::now() < deadline, "lockstep stalled");
             for k in 0..n {
                 if leave == Some((k, stepped[k])) {
@@ -15653,12 +15664,19 @@ mod net_lockstep_tests {
                     super::drain_sounds(sim.world.as_mut().unwrap());
                     hashes[k].push(sim.state_hash());
                     stepped[k] += 1;
+                } else if p.ended() {
+                    over[k] = true;
                 }
             }
         }
         let stayed: Vec<usize> = (0..n).filter(|&k| peers[k].is_some()).collect();
+        let span = stayed.iter().map(|&k| hashes[k].len()).min().unwrap_or(0);
+        assert!(
+            stayed.iter().all(|&k| hashes[k].len() == span),
+            "{game}: the peers stepped different spans"
+        );
         for &k in &stayed {
-            if let Some(t) = (0..TICKS as usize).find(|&t| hashes[stayed[0]][t] != hashes[k][t]) {
+            if let Some(t) = (0..span).find(|&t| hashes[stayed[0]][t] != hashes[k][t]) {
                 panic!("{game}: peer {k} forked at tick {t}");
             }
             let p = peers[k].as_mut().unwrap();

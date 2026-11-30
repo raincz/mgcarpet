@@ -185,7 +185,7 @@ const SECTIONS: &[Section] = &[
             setting("--weightless, --no-weightless", "gameplay.cheat.weightless"),
             setting(
                 "--plausible-spellbook, --no-plausible-spellbook",
-                "dev.plausible_spellbook",
+                "gameplay.sim.plausible_spellbook",
             ),
             own(
                 "--set-spellbook ID[:XP],...",
@@ -210,8 +210,8 @@ const SECTIONS: &[Section] = &[
             ),
             setting("--coords, --no-coords", "render.debug.coords"),
             setting("--fps, --no-fps", "render.debug.fps"),
-            setting("--pool-slots N", "sim.parameters.entity_pool_size"),
-            setting("--awake-range TILES", "sim.parameters.awake_range"),
+            setting("--pool-slots N", "gameplay.sim.entity_pool_size"),
+            setting("--awake-range TILES", "gameplay.sim.awake_range"),
             own(
                 "--no-terrain-features",
                 "Skip the level's terrain shaping at load (testing only).",
