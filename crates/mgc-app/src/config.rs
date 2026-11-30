@@ -757,8 +757,13 @@ pub struct RenderDebug {
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ControlsConfig {
-    /// Neutral input preferences (bindings, sensitivity, axis).
+    /// Neutral input preferences (sensitivity, axis).
     pub preferences: ControlPreferences,
+    /// The key map: every remappable keyboard/mouse action's bindings
+    /// (`crate::keymap`, the options menu's key section (CONTROLS tab)). Replaces the
+    /// old `preferences.bindings` profile, whose two layouts both fly
+    /// by default now (player ruling 2026-11-29).
+    pub keymap: crate::keymap::Keymap,
     /// The flight-control tiers.
     pub models: ControlModels,
 }
@@ -766,9 +771,6 @@ pub struct ControlsConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ControlPreferences {
-    /// Key-binding profile. P-class, input mapping ahead of the
-    /// `FlightInput` seam.
-    pub bindings: Bindings,
     /// Mouse-to-stick / mouse-look sensitivity multiplier (P-class
     /// preference, 1.0 = default).
     pub mouse_sensitivity: f32,
@@ -816,7 +818,6 @@ pub struct ControlPreferences {
 impl Default for ControlPreferences {
     fn default() -> Self {
         Self {
-            bindings: Bindings::Wasd,
             mouse_sensitivity: 1.0,
             mouse_sensitivity_x: 1.0,
             mouse_sensitivity_y: 1.0,
@@ -923,18 +924,6 @@ pub enum AltitudeModel {
     /// roof fully intact.
     #[serde(alias = "extended-lift")]
     Enhanced,
-}
-
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum Bindings {
-    /// The original scheme: mouse aims, Up/Down arrows accelerate/
-    /// decelerate, Left/Right arrows strafe.
-    #[default]
-    Classic,
-    /// W/S thrust, A/D strafe, mouse aims (arrows keep turn/pitch in
-    /// the enhanced thrust model).
-    Wasd,
 }
 
 // ===========================================================================
@@ -1782,7 +1771,7 @@ fn merge(base: &mut serde_json::Value, overlay: serde_json::Value) {
 /// renamed, retyped or its default changes, so stale generated
 /// baselines regenerate instead of feeding outdated values/shapes
 /// into the merge.
-const DEFAULTS_VERSION: u64 = 48;
+const DEFAULTS_VERSION: u64 = 50;
 
 /// Generate the defaults baseline so every option is spelled out and
 /// discoverable. Regenerates automatically when its `_version` stamp

@@ -1230,11 +1230,54 @@ fn book_cell(w: f32, h: f32, k: usize) -> [f32; 4] {
     ]
 }
 
+/// A book cell's quick-key badge. While the key is still its shipped
+/// digit, retail's own glyph `[30 + slot]` (faithful); rebound, the
+/// key's label in the same ink at the same spot; unbound, nothing —
+/// the spell has no key to press.
+fn quick_badge(
+    quads: &mut Vec<UiQuad>,
+    assets: &UiAssets,
+    keys: &[Option<String>; 10],
+    slot: usize,
+    cell: [f32; 4],
+    su: f32,
+) {
+    let digit = ((slot + 1) % 10).to_string();
+    match &keys[slot] {
+        Some(k) if *k == digit => push_opt(
+            quads,
+            assets.sprite_quad_tint(SPR_QUICK_DIGIT + slot, cell[0], cell[1], su, DIGIT_INK),
+        ),
+        Some(k) => quads.extend(assets.text_quads(
+            &short_key(k),
+            cell[0] + 2.0 * su,
+            cell[1] + 2.0 * su,
+            DIGIT_INK,
+            su,
+        )),
+        None => {}
+    }
+}
+
+/// A key label shortened for a small box: `Shift+`/`Ctrl+`/`Alt+` to
+/// `S+`/`C+`/`A+`, `Num 1` to `N1`, the mouse buttons to `M4`…
+pub fn short_key(label: &str) -> String {
+    label
+        .replace("Shift+", "S+")
+        .replace("Ctrl+", "C+")
+        .replace("Alt+", "A+")
+        .replace("Num ", "N")
+        .replace("Mouse ", "M")
+        .replace("Left ", "L")
+        .replace("Right ", "R")
+}
+
 /// Book screen quads + the display slot under the cursor (if any).
 pub fn book_quads(
     assets: &UiAssets,
     loadout: &LoadoutView,
     quick_binds: &[Option<u8>; 10],
+    quick_keys: &[Option<String>; 10],
     alert_blink: bool,
     w: f32,
     h: f32,
@@ -1334,16 +1377,7 @@ pub fn book_quads(
             // or a book-wide flag (+14421); we keep it always-on in the
             // book (deliberate: readable interpretation).
             if let Some(slot) = quick_binds.iter().position(|&b| b == Some(spell)) {
-                push_opt(
-                    &mut quads,
-                    assets.sprite_quad_tint(
-                        SPR_QUICK_DIGIT + slot,
-                        cell[0],
-                        cell[1],
-                        su,
-                        DIGIT_INK,
-                    ),
-                );
+                quick_badge(&mut quads, assets, quick_keys, slot, cell, su);
             }
             // LOCKED overlay (sub_24230 :27860): when castle_req
             // exceeds the castle's stored mana (or no castle stands),
@@ -1431,10 +1465,7 @@ pub fn book_quads(
         // the redraw (:27749-67) — without it the badge vanishes
         // exactly while hovering the cell you're assigning.
         if let Some(slot) = quick_binds.iter().position(|&b| b == Some(sp)) {
-            push_opt(
-                &mut quads,
-                assets.sprite_quad_tint(SPR_QUICK_DIGIT + slot, cell[0], cell[1], su, DIGIT_INK),
-            );
+            quick_badge(&mut quads, assets, quick_keys, slot, cell, su);
         }
     }
     // The whole screen bottom (below the map + spellbook) is simply
@@ -3483,6 +3514,7 @@ pub fn hotbar_quads(
     pane: &SelectorPane,
     view: &SelectorView,
     binds: &[Option<u8>; HOTBAR_SLOTS],
+    keys: &[Option<String>; HOTBAR_SLOTS],
     w: f32,
     h: f32,
     cursor: Option<(f32, f32)>,
@@ -3538,17 +3570,24 @@ pub fn hotbar_quads(
                 }
             }
         }
-        // The key's digit, top-centre — between the hand tags, clear
-        // of the meter along the bottom.
-        let digit = ((i + 1) % 10).to_string();
-        let dw = assets.text_width(&digit) * fs;
-        label(
-            quads,
-            &digit,
-            r[0] + (r[2] - dw) / 2.0,
-            r[1] + 2.0 * fs,
-            [1.0, 0.85, 0.4, 1.0],
-        );
+        // The key that equips the slot, top-centre — between the hand
+        // tags, clear of the meter along the bottom. It reads the key
+        // map (a rebound quick key shows its new key; an unbound one
+        // shows nothing), shortened to fit the box.
+        if let Some(key) = &keys[i] {
+            let mut text = key.clone();
+            if assets.text_width(&text) * fs > r[2] - 2.0 * fs {
+                text = short_key(&text);
+            }
+            let dw = assets.text_width(&text) * fs;
+            label(
+                quads,
+                &text,
+                r[0] + ((r[2] - dw) / 2.0).max(fs),
+                r[1] + 2.0 * fs,
+                [1.0, 0.85, 0.4, 1.0],
+            );
+        }
     };
     for (i, &r) in rects.iter().enumerate() {
         draw(&mut quads, i, r, false);

@@ -142,8 +142,10 @@ faithful defaults:
 - `altitude` — G-class: `faithful` (default) | `extended-lift`
   (adds explicit float keys E/Q, float-up capped at the level's
   highest terrain; wall blocking intact).
-- `bindings` — P-class: `classic` (default; mouse aims, arrows
-  accelerate/strafe) | `wasd`.
+- `controls.keymap` — P-class: every in-level key and mouse action,
+  remappable on the options menu's key section (CONTROLS tab) (two bindings each). The
+  defaults are the shipped keys, with the retired `bindings` profile
+  folded in: WASD and the arrows both fly (2026-11-29).
 - `mouse_sensitivity`, `invert_y` — P-class preferences (the
   originals shipped an invert option too).
 - `autofire` — enhancement: a held fire button re-clicks a click-only

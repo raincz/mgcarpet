@@ -17,9 +17,13 @@
 //! side bar.
 
 use crate::config::Config;
-use crate::settings::{self, Ctl, Mutability, Spec, Val};
+use crate::keymap::{self, ACTIONS, Action, SLOTS};
+use crate::settings::{self, Ctl, Domain, Mutability, Spec, Val};
 use crate::ui::UiAssets;
 use mgc_render::UiQuad;
+
+/// The CONTROLS group the key-map section follows.
+const KEYS_AFTER: &str = "controls · preferences";
 
 /// Panel geometry fractions of the viewport.
 const PANEL_X: f32 = 0.14;
@@ -65,6 +69,15 @@ pub struct MenuState {
     /// Rows a netplay session holds fixed (the host's rules): drawn
     /// locked, never applied.
     pinned: Vec<bool>,
+    /// Key section: the slot waiting for a key (`action`, slot index).
+    pub capture: Option<(Action, usize)>,
+    /// Key section: a modifier key pressed during a capture, bound alone
+    /// if it is released before any other key (Ctrl for the selector)
+    /// — pressed with another key it is that binding's modifier.
+    pub capture_mod: Option<winit::keyboard::KeyCode>,
+    /// Key section: the last rebind's note ("W was Accelerate"), shown in
+    /// the help box until the next capture.
+    pub notice: Option<String>,
 }
 
 impl MenuState {
@@ -77,6 +90,9 @@ impl MenuState {
             scroll_acc: 0.0,
             default_texts: specs.iter().map(|s| (s.read)(&d).current_text()).collect(),
             pinned: vec![false; specs.len()],
+            capture: None,
+            capture_mod: None,
+            notice: None,
         }
     }
 
@@ -97,6 +113,29 @@ impl MenuState {
         self.tab = tab;
         self.scroll = 0;
         self.scroll_acc = 0.0;
+        self.capture = None;
+        self.capture_mod = None;
+        self.notice = None;
+    }
+
+    #[cfg(test)]
+    fn clone_for_test(&self) -> MenuState {
+        MenuState {
+            tab: self.tab,
+            drag: None,
+            scroll: self.scroll,
+            scroll_acc: 0.0,
+            default_texts: self.default_texts.clone(),
+            pinned: self.pinned.clone(),
+            capture: None,
+            capture_mod: None,
+            notice: None,
+        }
+    }
+
+    /// Is the key section waiting for a key?
+    pub fn capturing(&self) -> bool {
+        self.capture.is_some()
     }
 
     /// Jump the scroll to a row offset (a scroll-track click; the
@@ -115,6 +154,10 @@ pub enum Hit {
     Widget(usize),
     /// A click on the scroll track: jump to this row offset.
     ScrollTo(usize),
+    /// Key section: one of an action's binding slots.
+    KeySlot(Action, usize),
+    /// Key section: the reset-to-defaults row.
+    KeyReset,
 }
 
 /// One VISIBLE laid-out row on the active tab.
@@ -124,6 +167,18 @@ struct Row {
     y: f32,
     /// Heading text (group rows only).
     heading: Option<String>,
+    /// Key section: the action this row binds.
+    action: Option<Action>,
+    /// Key section: the reset-to-defaults row.
+    reset: bool,
+}
+
+/// One logical row before scrolling.
+enum Logical {
+    Heading(String),
+    Spec(usize),
+    Action(Action),
+    Reset,
 }
 
 struct Layout {
@@ -134,6 +189,9 @@ struct Layout {
     row_h: f32,
     panel: [f32; 4],
     tab_h: f32,
+    /// Each tab's rect: its title's width plus an equal share of the
+    /// bar's spare width (titles of uneven length share it fairly).
+    tabs: Vec<[f32; 4]>,
     /// The visible slice of this tab's rows, y assigned.
     rows: Vec<Row>,
     /// Widget column: x, width (the interactive strip of a row).
@@ -180,20 +238,45 @@ fn layout(assets: &UiAssets, specs: &[Spec], st: &MenuState, w: f32, h: f32) -> 
         (head != domain.title()).then_some(head)
     };
 
-    // This tab's full logical row list (headings + options).
-    let mut logical: Vec<(Option<usize>, Option<String>)> = Vec::new();
+    // This tab's full logical row list (headings + options). The
+    // CONTROLS tab carries the key map as its own section, right below
+    // the preferences (player ruling 2026-11-30 — no extra top-level
+    // tab): the action table's rows, grouped, and a reset row.
+    let mut logical: Vec<Logical> = Vec::new();
+    let keys_block = |logical: &mut Vec<Logical>| {
+        let mut group = "";
+        for &a in ACTIONS.iter().filter(|a| !a.fixed()) {
+            if a.group() != group {
+                logical.push(Logical::Heading(format!(
+                    "KEYS: {}",
+                    a.group().to_uppercase()
+                )));
+                group = a.group();
+            }
+            logical.push(Logical::Action(a));
+        }
+        logical.push(Logical::Reset);
+    };
     let mut last_group = "";
+    let mut keys_done = domain != Domain::Controls;
     for (i, spec) in specs.iter().enumerate() {
         if spec.domain != domain {
             continue;
         }
+        if !keys_done && last_group == KEYS_AFTER && spec.group != KEYS_AFTER {
+            keys_block(&mut logical);
+            keys_done = true;
+        }
         if spec.group != last_group {
             if let Some(head) = heading_text(spec.group) {
-                logical.push((None, Some(head)));
+                logical.push(Logical::Heading(head));
             }
             last_group = spec.group;
         }
-        logical.push((Some(i), None));
+        logical.push(Logical::Spec(i));
+    }
+    if !keys_done {
+        keys_block(&mut logical);
     }
 
     let top = panel[1] + tab_h + pad;
@@ -204,13 +287,40 @@ fn layout(assets: &UiAssets, specs: &[Spec], st: &MenuState, w: f32, h: f32) -> 
 
     let mut rows = Vec::new();
     let mut y = top;
-    for (spec, heading) in logical.into_iter().skip(scroll).take(capacity) {
-        rows.push(Row { spec, y, heading });
+    for row in logical.into_iter().skip(scroll).take(capacity) {
+        let (spec, heading, action, reset) = match row {
+            Logical::Heading(h) => (None, Some(h), None, false),
+            Logical::Spec(i) => (Some(i), None, None, false),
+            Logical::Action(a) => (None, None, Some(a), false),
+            Logical::Reset => (None, None, None, true),
+        };
+        rows.push(Row {
+            spec,
+            y,
+            heading,
+            action,
+            reset,
+        });
         y += row_h;
     }
 
     let scrollbar =
         (total > capacity).then(|| [panel[0] + panel[2] - 6.0 * s, top, 4.0 * s, avail - pad]);
+
+    let widths: Vec<f32> = settings::DOMAINS
+        .iter()
+        .map(|d| assets.text_width(d.title()) * fs)
+        .collect();
+    let spare = ((panel[2] - widths.iter().sum::<f32>()) / widths.len() as f32).max(0.0);
+    let mut x = panel[0];
+    let tabs = widths
+        .iter()
+        .map(|&tw| {
+            let r = [x, panel[1], tw + spare, tab_h];
+            x += tw + spare;
+            r
+        })
+        .collect();
 
     Layout {
         s,
@@ -219,6 +329,7 @@ fn layout(assets: &UiAssets, specs: &[Spec], st: &MenuState, w: f32, h: f32) -> 
         row_h,
         panel,
         tab_h,
+        tabs,
         rows,
         widget_x: panel[0] + panel[2] * 0.42,
         widget_w: panel[2] * 0.32,
@@ -235,8 +346,7 @@ fn inside(r: [f32; 4], c: (f32, f32)) -> bool {
 }
 
 fn tab_rect(l: &Layout, i: usize) -> [f32; 4] {
-    let tw = l.panel[2] / settings::DOMAINS.len() as f32;
-    [l.panel[0] + tw * i as f32, l.panel[1], tw, l.tab_h]
+    l.tabs[i]
 }
 
 /// Is row `i`'s widget interactive in the menu?
@@ -289,6 +399,19 @@ pub fn hit_test(
         }
     }
     for row in &l.rows {
+        if let Some(a) = row.action {
+            for slot in 0..SLOTS {
+                if inside(key_slot_rect(&l, row.y, slot), cursor) {
+                    return Hit::KeySlot(a, slot);
+                }
+            }
+            continue;
+        }
+        if row.reset && inside(key_slot_rect(&l, row.y, 0), cursor) {
+            return Hit::KeyReset;
+        }
+    }
+    for row in &l.rows {
         let Some(i) = row.spec else { continue };
         let widget = [l.widget_x, row.y, l.widget_w, l.row_h];
         if inside(widget, cursor) && row_live(st, specs, i) {
@@ -296,6 +419,21 @@ pub fn hit_test(
         }
     }
     Hit::None
+}
+
+/// Key section: binding slot `slot`'s box within a row. Key rows have no
+/// key-hint column, so the two slots share the widget strip widened to
+/// the panel's right edge.
+fn key_slot_rect(l: &Layout, y: f32, slot: usize) -> [f32; 4] {
+    let gap = 6.0 * l.s;
+    let right = l.panel[0] + l.panel[2] - 14.0 * l.s;
+    let w = ((right - l.widget_x) - gap) / SLOTS as f32;
+    [
+        l.widget_x + slot as f32 * (w + gap),
+        y + 1.5 * l.s,
+        w,
+        l.row_h - 3.0 * l.s,
+    ]
 }
 
 /// The slider/stop-bar track rect within a row's widget strip.
@@ -527,10 +665,89 @@ pub fn draw(
 
     // Rows.
     let mut hovered: Option<usize> = None;
+    let mut hovered_action: Option<Action> = None;
+    let mut hovered_reset = false;
     for row in &l.rows {
         let ty = row.y + (l.row_h - l.lh) / 2.0;
         if let Some(head) = &row.heading {
             quads.extend(assets.text_quads(head, px + pad, ty, INK_HEADING, fs));
+            continue;
+        }
+        let row_rect = [px, row.y, pw, l.row_h];
+        let row_hot = inside(row_rect, cursor) && cursor.1 < l.desc_y;
+        if let Some(a) = row.action {
+            if row_hot {
+                hovered_action = Some(a);
+                quads.push(crate::ui::solid(row_rect, ROW_HOVER_BG));
+            }
+            quads.extend(assets.text_quads(a.label(), px + pad + indent, ty, INK_LABEL, fs));
+            let binds = cfg.controls.keymap.get(a);
+            let defaults = a.defaults();
+            for slot in 0..SLOTS {
+                let r = key_slot_rect(&l, row.y, slot);
+                let waiting = st.capture == Some((a, slot));
+                let hot = inside(r, cursor);
+                let changed = binds[slot] != defaults[slot];
+                let ink = if waiting {
+                    INK_WHITE
+                } else if changed {
+                    INK_VAL_CHANGED
+                } else {
+                    INK_VAL_DEFAULT
+                };
+                let bg = if waiting {
+                    [1.0, 1.0, 1.0, 0.22]
+                } else if hot {
+                    [1.0, 1.0, 1.0, 0.12]
+                } else {
+                    [1.0, 1.0, 1.0, 0.05]
+                };
+                quads.push(crate::ui::solid(r, bg));
+                let text = if waiting {
+                    "press a key...".to_string()
+                } else {
+                    binds[slot].map_or_else(|| "-".to_string(), |b| b.label())
+                };
+                let tw = assets.text_width(&text) * fs;
+                quads.extend(assets.text_quads(
+                    &text,
+                    r[0] + ((r[2] - tw) / 2.0).max(2.0 * s),
+                    ty,
+                    ink,
+                    fs,
+                ));
+            }
+            continue;
+        }
+        if row.reset {
+            let r = key_slot_rect(&l, row.y, 0);
+            let hot = inside(r, cursor);
+            if row_hot {
+                hovered_reset = true;
+            }
+            quads.push(crate::ui::solid(
+                r,
+                if hot {
+                    [1.0, 1.0, 1.0, 0.12]
+                } else {
+                    [1.0, 1.0, 1.0, 0.05]
+                },
+            ));
+            let default = cfg.controls.keymap == keymap::Keymap::default();
+            let text = "reset all";
+            let tw = assets.text_width(text) * fs;
+            quads.extend(assets.text_quads(
+                text,
+                r[0] + (r[2] - tw) / 2.0,
+                ty,
+                if default {
+                    INK_VAL_DEFAULT
+                } else {
+                    INK_VAL_CHANGED
+                },
+                fs,
+            ));
+            quads.extend(assets.text_quads("Default keys", px + pad + indent, ty, INK_LABEL, fs));
             continue;
         }
         let i = row.spec.unwrap();
@@ -539,8 +756,7 @@ pub fn draw(
         let val = (spec.read)(cfg);
         let cur_text = val.current_text();
         let changed = cur_text != st.default_texts[i];
-        let row_rect = [px, row.y, pw, l.row_h];
-        if inside(row_rect, cursor) && cursor.1 < l.desc_y {
+        if row_hot {
             hovered = Some(i);
             quads.push(crate::ui::solid(row_rect, ROW_HOVER_BG));
         }
@@ -653,10 +869,23 @@ pub fn draw(
             }
         }
 
-        // Key hint, right-aligned (clear of the scroll bar).
-        if let Some(key) = spec.key {
-            let kw = assets.text_width(key) * fs;
-            quads.extend(assets.text_quads(key, px + pw - pad - 6.0 * s - kw, ty, INK_LOCKED, fs));
+        // Key hint, right-aligned (clear of the scroll bar): a runtime
+        // toggle shows its LIVE binding from the key map; the fixed
+        // keys (Alt+Enter) their registry hint.
+        let hint = match Action::for_option(spec.cfg_path) {
+            Some(a) => cfg
+                .controls
+                .keymap
+                .get(a)
+                .iter()
+                .flatten()
+                .next()
+                .map(|b| b.label()),
+            None => spec.key.map(str::to_string),
+        };
+        if let Some(key) = hint {
+            let kw = assets.text_width(&key) * fs;
+            quads.extend(assets.text_quads(&key, px + pw - pad - 6.0 * s - kw, ty, INK_LOCKED, fs));
         }
     }
 
@@ -673,6 +902,49 @@ pub fn draw(
             *dy += l.lh;
         }
     };
+    // The key-map rows' help (CONTROLS tab): a capture's prompt, the
+    // hovered action, the reset row — each under the last rebind's
+    // note.
+    let keys_help = st.capture.is_some() || hovered_action.is_some() || hovered_reset;
+    if keys_help || (hovered.is_none() && st.notice.is_some()) {
+        if let Some(note) = &st.notice {
+            put(&mut quads, note, INK_VAL_CHANGED, &mut dy);
+        }
+        if let Some((a, _)) = st.capture {
+            put(
+                &mut quads,
+                &format!(
+                    "{}: press the new key or mouse button (with Shift, Ctrl or Alt for a chord). \
+                     Esc cancels.",
+                    a.label()
+                ),
+                INK_DESC,
+                &mut dy,
+            );
+        } else if let Some(a) = hovered_action {
+            put(
+                &mut quads,
+                &format!("{}: {}", a.label(), a.help()),
+                INK_DESC,
+                &mut dy,
+            );
+            put(
+                &mut quads,
+                "Click a slot to change it, right-click to clear it.",
+                INK_DESC_SEL,
+                &mut dy,
+            );
+        } else if hovered_reset {
+            put(
+                &mut quads,
+                "Default keys: put every key back the way the game ships. The option toggles, \
+                 the cheats, Esc and Alt+Enter keep their keys.",
+                INK_DESC,
+                &mut dy,
+            );
+        }
+        return quads;
+    }
     match hovered {
         Some(i) => {
             let spec = &specs[i];
@@ -789,6 +1061,112 @@ mod tests {
             "{} option texts overflow the {budget}-line box ({:.0} px wide):\n{}",
             over.len(),
             max_w,
+            over.join("\n")
+        );
+    }
+
+    /// THE KEYS TAB FITS (the same 4:3 layout and FONT1 as the option
+    /// texts): seven tab titles in their tabs, every default key label
+    /// in its slot, every action's help (plus the slot hint, or the
+    /// capture prompt) in the help box. Skips without a baked UI bundle.
+    #[test]
+    fn the_key_section_fits_and_follows_the_preferences() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../baked/assets");
+        let Ok(b) = mgc_formats::bundle::Bundle::load(&root.join("mc2-night")) else {
+            eprintln!("skip: no baked mc2-night bundle");
+            return;
+        };
+        let Some((idx, px)) = b.ui_sprites.as_ref() else {
+            return;
+        };
+        let assets = UiAssets::build(
+            idx.clone(),
+            px,
+            &b.palette,
+            b.blend_lut.as_deref(),
+            false,
+            b.font.as_ref().map(|(i, p)| (i, p.as_slice())),
+            b.web_sprites.as_ref().map(|(i, p)| (i, p.as_slice())),
+        );
+        let specs = settings::registry();
+        let mut st = MenuState::new(&specs);
+        st.set_tab(
+            settings::DOMAINS
+                .iter()
+                .position(|d| *d == Domain::Controls)
+                .unwrap(),
+        );
+        let (w, h) = (1280.0, 960.0);
+        let l = layout(&assets, &specs, &st, w, h);
+        let mut over = Vec::new();
+        for (i, d) in settings::DOMAINS.iter().enumerate() {
+            let tw = assets.text_width(d.title()) * l.fs;
+            if tw > tab_rect(&l, i)[2] - 4.0 * l.s {
+                over.push(format!("tab {}: {tw:.0} px", d.title()));
+            }
+        }
+        let slot_w = key_slot_rect(&l, 0.0, 0)[2];
+        for &a in ACTIONS.iter().filter(|a| !a.fixed()) {
+            for b in a.defaults().into_iter().flatten() {
+                let tw = assets.text_width(&b.label()) * l.fs;
+                if tw > slot_w - 4.0 * l.s {
+                    over.push(format!("{}: {} is {tw:.0} px", a.id(), b.label()));
+                }
+            }
+            if assets.text_width(a.label()) * l.fs > l.widget_x - l.panel[0] - 30.0 * l.s {
+                over.push(format!("{}: label too wide", a.id()));
+            }
+        }
+        let max_w = (l.panel[2] - 2.0 * 8.0 * l.s) / l.fs;
+        let budget = ((l.panel[1] + l.panel[3] - 2.0 * l.s - (l.desc_y + 4.0 * l.s)) / l.lh).floor()
+            as usize;
+        let hint = wrap(
+            &assets,
+            "Click a slot to change it, right-click to clear it.",
+            max_w,
+        )
+        .len();
+        for &a in ACTIONS.iter().filter(|a| !a.fixed()) {
+            let head = wrap(&assets, &format!("{}: {}", a.label(), a.help()), max_w).len();
+            if head + hint > budget {
+                over.push(format!("{}: help {head} + {hint} lines", a.id()));
+            }
+            let capture = wrap(
+                &assets,
+                &format!(
+                    "{}: press the new key or mouse button (with Shift, Ctrl or Alt for a \
+                     chord). Esc cancels.",
+                    a.label()
+                ),
+                max_w,
+            )
+            .len();
+            // The capture prompt can follow a one-line notice.
+            if capture + 1 > budget {
+                over.push(format!("{}: capture prompt {capture} lines", a.id()));
+            }
+        }
+        // The key section is on the CONTROLS tab, after its preferences,
+        // and lists no fixed key.
+        let all = st.clone_for_test();
+        let mut full = layout(&assets, &specs, &all, w, 40_000.0).rows;
+        full.retain(|r| r.action.is_some() || r.spec.is_some());
+        let first_key = full
+            .iter()
+            .position(|r| r.action.is_some())
+            .expect("key rows listed");
+        let last_pref = full
+            .iter()
+            .rposition(|r| r.spec.is_some_and(|i| specs[i].group == KEYS_AFTER))
+            .unwrap();
+        assert_eq!(first_key, last_pref + 1, "keys follow the preferences");
+        assert!(
+            full.iter().all(|r| r.action.is_none_or(|a| !a.fixed())),
+            "fixed keys are not listed"
+        );
+        assert!(
+            over.is_empty(),
+            "the key section overflows:\n{}",
             over.join("\n")
         );
     }

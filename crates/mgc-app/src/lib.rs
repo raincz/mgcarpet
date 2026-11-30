@@ -19,6 +19,7 @@ mod entities;
 mod film;
 mod frontend;
 mod frontend_mc1;
+mod keymap;
 mod launcher_data;
 mod launcher_screen;
 mod lobby;
@@ -2682,6 +2683,15 @@ struct App {
     /// Alt latch, for the Alt+Enter fullscreen combo. Tracked at the
     /// very top of the key handler so no early `return` can strand it.
     alt_held: bool,
+    /// The keymap's HOLD inputs currently down (keys and mouse
+    /// buttons) — [`HeldKeys`] is derived from it, so an action bound
+    /// to two keys holds while either is down. A press joins only when
+    /// it reaches the flight arm (a modal swallows it, as before); a
+    /// release always leaves, so nothing sticks behind a modal.
+    pressed: std::collections::HashSet<keymap::Input>,
+    /// The MC2 map's roster latch (`keymap::Action::Roster`, Alt by
+    /// default) — apart from `alt_held`, the Alt MODIFIER.
+    roster_held: bool,
     last_frame: std::time::Instant,
     accumulator: f32,
     /// Toast-decay clock: WALL seconds toward the next 24Hz
@@ -3028,6 +3038,8 @@ impl App {
             shift_held: false,
             ctrl_mod: false,
             alt_held: false,
+            pressed: std::collections::HashSet::new(),
+            roster_held: false,
             last_frame: std::time::Instant::now(),
             accumulator: 0.0,
             toast_accumulator: 0.0,
@@ -4090,17 +4102,216 @@ impl App {
         self.net.is_some() && self.mini.is_some() && !self.paused
     }
 
+    /// The full-screen map toggle (the Map action, Enter by default).
+    fn toggle_map_view(&mut self) {
+        if let Some(r) = &mut self.renderer {
+            let on = !r.map_view();
+            r.set_map_view(on);
+            // The screen-mode ding (sub_3DC90 :49072 —
+            // sound 14 on EVERY mode switch, enter and
+            // exit alike). While paused the request sits
+            // in the mixer and flushes on unpause — the
+            // retail deferred-ding quirk.
+            self.ui_ding();
+            if self.selector.map_book {
+                // The BOOK map (retail MC1): the cursor is
+                // freed for spell binding; closing returns
+                // to mouse-look. Entering/leaving fixes
+                // your ORIENTATION but not your velocity
+                // (player ground truth; traced as EMERGENT
+                // — map modes write no input, so the
+                // steering filters decay ~×0.75/tick while
+                // the target speed persists,
+                // :49017-20/:49044). We recenter the
+                // virtual stick; the sim's filters decay
+                // on their own because tick_input sends
+                // zero stick while the book is open.
+                if on {
+                    self.set_grab(false);
+                    self.fire_held = false;
+                    self.fire_right_held = false;
+                } else {
+                    self.set_grab(true);
+                }
+                self.stick = VirtualStick::default();
+            }
+            // The BOOKLESS map (retail MC2, player-ruled
+            // 2026-07-24): the pointer stays GRABBED and
+            // hidden — normal controls (mouse-look/stick,
+            // fire, keys) remain fully live under the map;
+            // the roster comes up on ALT, the selector on
+            // CTRL (which frees the cursor while held).
+            // Nothing to do on toggle.
+        }
+    }
+
+    /// Zoom whichever map surface is showing — the in-flight radar,
+    /// or the map screen while it is open (each keeps its own zoom).
+    fn zoom_maps(&mut self, factor: f32) {
+        if let Some(r) = &mut self.renderer {
+            if r.map_view() {
+                r.zoom_map_screen(factor);
+                println!("map zoom: {:.2}x", r.map_screen_mag());
+            } else {
+                r.zoom_minimap(factor);
+                println!("radar zoom: {:.0} tiles", r.minimap_zoom());
+            }
+        }
+    }
+
+    /// A PRESS action bound to a mouse button, fired from the flight
+    /// arm (the keyboard runs the same actions through its own,
+    /// screen-gated dispatch).
+    fn mouse_press_action(&mut self, a: keymap::Action) {
+        use keymap::Action as A;
+        if self.option_action(a) {
+            return;
+        }
+        match a {
+            A::Pause => self.toggle_menu(),
+            A::Map if self.screen == Screen::Level => self.toggle_map_view(),
+            A::ZoomIn => self.zoom_maps(0.8),
+            A::ZoomOut => self.zoom_maps(1.25),
+            A::Respawn => self.pending_respawn = true,
+            A::FullStop => {
+                self.pending_full_stop = true;
+                self.stick = VirtualStick::default();
+            }
+            A::Suicide => {
+                self.pending_suicide = !self.cfg.controls.preferences.disable_suicide_key;
+            }
+            A::Demolish => self.pending_demolish = true,
+            A::WinLevel => {
+                self.pending_cheat = Some(mgc_formats::recover::Cheat::WinLevel);
+                self.mini_toast(".. CHEAT: win level");
+            }
+            _ => {
+                if let Some(d) = a.quick_slot()
+                    && let Some(spell) = self.quick_binds[d]
+                {
+                    self.equip_spell(spell, u8::from(self.ctrl_mod));
+                }
+            }
+        }
+    }
+
+    /// The modifier set a press carries right now.
+    fn key_mods(&self) -> keymap::Mods {
+        keymap::Mods {
+            shift: self.shift_held,
+            ctrl: self.ctrl_mod,
+            alt: self.alt_held,
+        }
+    }
+
+    /// Re-derive the flight holds from the inputs currently down.
+    fn refresh_held_keys(&mut self) {
+        use keymap::Action as A;
+        let (km, p) = (&self.cfg.controls.keymap, &self.pressed);
+        self.keys = HeldKeys {
+            forward: km.held(A::ThrottleForward, p),
+            back: km.held(A::ThrottleBack, p),
+            left: km.held(A::StrafeLeft, p),
+            right: km.held(A::StrafeRight, p),
+            up: km.held(A::AltitudeUp, p),
+            down: km.held(A::AltitudeDown, p),
+            turn_left: km.held(A::TurnLeft, p),
+            turn_right: km.held(A::TurnRight, p),
+            pitch_up: km.held(A::PitchUp, p),
+            pitch_down: km.held(A::PitchDown, p),
+        };
+    }
+
+    /// A cast binding's press or release, whatever it is bound to. With
+    /// Shift or Alt held a PRESS steps that hand's cycle ring instead
+    /// (remc2 PI:528-546 — the click is consumed, no cast fires; Alt
+    /// wins, as in retail's else-if order).
+    fn cast_input(&mut self, hand: u8, down: bool) {
+        if down && (self.alt_held || self.shift_held) {
+            self.cycle_spell_ring(hand, self.alt_held);
+            return;
+        }
+        if hand == 0 {
+            self.fire_held = down;
+        } else {
+            self.fire_right_held = down;
+        }
+    }
+
+    /// The key section's capture: the next key becomes the waiting slot's
+    /// binding. Esc cancels. A modifier pressed first is held as the
+    /// chord's modifier — or bound ALONE if released before any other
+    /// key (Ctrl for the selector, Alt for the roster).
+    fn capture_key(&mut self, code: KeyCode, down: bool) {
+        let Some(st) = self.menu.as_mut() else {
+            return;
+        };
+        if code == KeyCode::Escape {
+            if down {
+                st.capture = None;
+                st.capture_mod = None;
+                st.notice = None;
+            }
+            return;
+        }
+        if keymap::is_modifier(code) {
+            if down {
+                st.capture_mod.get_or_insert(code);
+            } else if st.capture_mod == Some(code) {
+                self.finish_capture(keymap::Binding::key(code));
+            }
+            return;
+        }
+        if !down {
+            return;
+        }
+        if !keymap::bindable(code) {
+            st.notice = Some("That key cannot be bound.".to_string());
+            return;
+        }
+        let b = keymap::Binding {
+            input: keymap::Input::Key(code),
+            mods: self.key_mods(),
+        };
+        self.finish_capture(b);
+    }
+
+    /// Commit a captured binding to the waiting slot, moving it off
+    /// whatever action held it, and save the key map.
+    fn finish_capture(&mut self, b: keymap::Binding) {
+        let Some(st) = self.menu.as_mut() else {
+            return;
+        };
+        let Some((a, slot)) = st.capture.take() else {
+            return;
+        };
+        st.capture_mod = None;
+        let moved = self.cfg.controls.keymap.assign(a, slot, b);
+        st.notice = Some(match moved {
+            Some(o) => format!(
+                "{} moved to {}: {} lost it.",
+                b.label(),
+                a.label(),
+                o.label()
+            ),
+            None => format!("{}: {}.", a.label(), b.label()),
+        });
+        self.refresh_held_keys();
+        self.persist_path("controls.keymap");
+    }
+
     /// The runtime option keys (session-only — never persisted; the
-    /// menu is the persisting path). Returns true when the key was
-    /// one of them. Live both in flight and inside the menu.
-    fn option_key(&mut self, code: KeyCode) -> bool {
+    /// menu is the persisting path) — the keymap's toggle and cheat
+    /// actions. Returns true when the action was one of them. Live
+    /// both in flight and inside the menu.
+    fn option_action(&mut self, action: keymap::Action) -> bool {
         // (cfg_path, mutate) pairs keep the apply path shared with the
         // menu via apply_option; the second element is the concise
         // in-game toast ("<Name> on/off" / "Game speed <label>" —
         // retail echoes live toggles on screen).
         let onoff = |v: bool| if v { "on" } else { "off" };
-        let (path, toast) = match code {
-            KeyCode::F1 => {
+        let (path, toast) = match action {
+            keymap::Action::Sound => {
                 self.cfg.audio.sound = !self.cfg.audio.sound;
                 let v = self.cfg.audio.sound;
                 if v {
@@ -4117,7 +4328,7 @@ impl App {
                 );
                 ("audio.sound", format!("Sound {}", onoff(v)))
             }
-            KeyCode::F2 => {
+            keymap::Action::Music => {
                 self.cfg.audio.music = !self.cfg.audio.music;
                 let v = self.cfg.audio.music;
                 if v {
@@ -4136,7 +4347,7 @@ impl App {
             }
             // Game speed (retail F3; MC1 cycles its three levels —
             // ours adds slow).
-            KeyCode::F3 => {
+            keymap::Action::GameSpeed => {
                 self.cfg.sim.options.game_speed = self.cfg.sim.options.game_speed.cycle();
                 let speed = self.cfg.sim.options.game_speed;
                 println!("game speed: {}", speed.label());
@@ -4147,7 +4358,7 @@ impl App {
             }
             // F4 = retail soften (a screen-space smoothing filter) —
             // not implemented; reserved.
-            KeyCode::F5 => {
+            keymap::Action::Reflections => {
                 self.cfg.render.preference.reflections = !self.cfg.render.preference.reflections;
                 let v = self.cfg.render.preference.reflections;
                 println!("reflections: {}", onoff(v));
@@ -4156,7 +4367,7 @@ impl App {
                     format!("Reflections {}", onoff(v)),
                 )
             }
-            KeyCode::F6 => {
+            keymap::Action::Sky => {
                 self.cfg.render.preference.sky = !self.cfg.render.preference.sky;
                 let v = self.cfg.render.preference.sky;
                 println!(
@@ -4175,7 +4386,7 @@ impl App {
                 ("render.preference.sky", format!("Sky {}", onoff(v)))
             }
             // F7 = retail shadows — no shadows option yet.
-            KeyCode::KeyG => {
+            keymap::Action::DevSpells => {
                 self.cfg.gameplay.cheat.dev_spells = !self.cfg.gameplay.cheat.dev_spells;
                 let v = self.cfg.gameplay.cheat.dev_spells;
                 println!(
@@ -4192,7 +4403,7 @@ impl App {
                 )
             }
             // H = invincibility (a cheat, keyed next to G).
-            KeyCode::KeyH => {
+            keymap::Action::Invincible => {
                 self.cfg.gameplay.cheat.invincible = !self.cfg.gameplay.cheat.invincible;
                 let v = self.cfg.gameplay.cheat.invincible;
                 println!(
@@ -4226,7 +4437,7 @@ impl App {
             // B and N — under G/H/J, unmapped by anything, and clear
             // of the WASD pad. `option_key` is now shift-gated too, so
             // no future Shift+<letter> can be shadowed this way.
-            KeyCode::KeyJ => {
+            keymap::Action::Ghost => {
                 self.cfg.gameplay.cheat.ghost = !self.cfg.gameplay.cheat.ghost;
                 let v = self.cfg.gameplay.cheat.ghost;
                 println!(
@@ -4239,7 +4450,7 @@ impl App {
                 );
                 ("gameplay.cheat.ghost", format!("Ghost mode {}", onoff(v)))
             }
-            KeyCode::KeyB => {
+            keymap::Action::Inert => {
                 self.cfg.gameplay.cheat.inert = !self.cfg.gameplay.cheat.inert;
                 let v = self.cfg.gameplay.cheat.inert;
                 println!(
@@ -4253,7 +4464,7 @@ impl App {
                 ("gameplay.cheat.inert", format!("Inert mode {}", onoff(v)))
             }
             // N = weightless (the last key of the cheat row).
-            KeyCode::KeyN => {
+            keymap::Action::Weightless => {
                 self.cfg.gameplay.cheat.weightless = !self.cfg.gameplay.cheat.weightless;
                 let v = self.cfg.gameplay.cheat.weightless;
                 println!(
@@ -6098,19 +6309,29 @@ impl App {
         }
     }
 
+    /// Quick slot `i`'s key as the key map has it ("3", "Num 3"), or
+    /// the slot number when the key is unbound.
+    fn quick_key_name(&self, i: usize) -> String {
+        self.cfg.controls.keymap.quick_labels()[i]
+            .clone()
+            .unwrap_or_else(|| format!("slot {}", i + 1))
+    }
+
     /// Promote a pane spell onto the hotbar: the first free key; a
     /// spell already on a key stays put; a full bar says so.
     fn hotbar_promote(&mut self, spell: u8) {
         let name = self.pane_spell_name(spell);
         if let Some(i) = self.quick_binds.iter().position(|b| *b == Some(spell)) {
-            self.mini_toast(format!("{name} is on key {}", (i + 1) % 10));
+            let key = self.quick_key_name(i);
+            self.mini_toast(format!("{name} is on key {key}"));
             return;
         }
         match self.quick_binds.iter().position(Option::is_none) {
             Some(i) => {
                 self.quick_binds[i] = Some(spell);
                 self.quick_keys_changed();
-                self.mini_toast(format!("Key {}: {name}", (i + 1) % 10));
+                let key = self.quick_key_name(i);
+                self.mini_toast(format!("Key {key}: {name}"));
             }
             None => self.mini_toast("Hotbar full - drag a key off the bar to free one"),
         }
@@ -8330,6 +8551,7 @@ impl App {
                         assets,
                         &loadout,
                         &self.quick_binds,
+                        &self.cfg.controls.keymap.quick_labels(),
                         alert_blink,
                         size.0,
                         size.1,
@@ -8521,6 +8743,7 @@ impl App {
                             pane,
                             &view,
                             &self.quick_binds,
+                            &self.cfg.controls.keymap.quick_labels(),
                             size.0,
                             size.1,
                             open.then_some(self.cursor),
@@ -8558,7 +8781,7 @@ impl App {
                 // (its position freezes), so a stale low
                 // position must not pin the roster open; ALT
                 // is that map's trigger.
-                if self.alt_held || (!self.grabbed && self.cursor.1 >= strip_top) {
+                if self.roster_held || (!self.grabbed && self.cursor.1 >= strip_top) {
                     let colors = entities::roster_team_colors(
                         sess.level.game,
                         sess.level.mc2_env,
@@ -9535,6 +9758,12 @@ impl ApplicationHandler for App {
             }
             WindowEvent::MouseInput { state, button, .. } => {
                 let down = state == ElementState::Pressed;
+                // A release always leaves the held set (a mouse button
+                // can carry a hold binding too).
+                if !down && let Some(m) = keymap::Mouse::of(button) {
+                    self.pressed.remove(&keymap::Input::Mouse(m));
+                    self.refresh_held_keys();
+                }
                 if self.screen == Screen::Launcher {
                     if down && button == MouseButton::Left {
                         let size = self.view_size();
@@ -9601,6 +9830,34 @@ impl ApplicationHandler for App {
                 }
                 if self.menu.is_some() {
                     // The options menu owns the pointer while open.
+                    // Key section: a capture takes the next mouse button as
+                    // its binding; a right-click on a slot clears it.
+                    if self.menu.as_ref().is_some_and(|m| m.capturing()) {
+                        if down && let Some(m) = keymap::Mouse::of(button) {
+                            self.finish_capture(keymap::Binding {
+                                input: keymap::Input::Mouse(m),
+                                mods: self.key_mods(),
+                            });
+                        }
+                        return;
+                    }
+                    if down
+                        && button == MouseButton::Right
+                        && let Some(assets) = ui_assets!(self)
+                    {
+                        let size = self.view_size();
+                        let st = self.menu.as_ref().unwrap();
+                        if let menu::Hit::KeySlot(a, slot) =
+                            menu::hit_test(assets, &self.specs, st, size.0, size.1, self.cursor)
+                        {
+                            self.cfg.controls.keymap.clear(a, slot);
+                            self.menu.as_mut().unwrap().notice =
+                                Some(format!("{}: slot {} cleared.", a.label(), slot + 1));
+                            self.refresh_held_keys();
+                            self.persist_path("controls.keymap");
+                        }
+                        return;
+                    }
                     if button == MouseButton::Left {
                         let size = self.view_size();
                         if down {
@@ -9643,6 +9900,19 @@ impl ApplicationHandler for App {
                                         if changed && self.menu.as_ref().unwrap().drag.is_none() {
                                             self.persist_option(&self.specs[i]);
                                         }
+                                    }
+                                    menu::Hit::KeySlot(a, slot) => {
+                                        let st = self.menu.as_mut().unwrap();
+                                        st.capture = Some((a, slot));
+                                        st.capture_mod = None;
+                                        st.notice = None;
+                                    }
+                                    menu::Hit::KeyReset => {
+                                        self.cfg.controls.keymap = keymap::Keymap::default();
+                                        self.menu.as_mut().unwrap().notice =
+                                            Some("Every key is back to its default.".to_string());
+                                        self.refresh_held_keys();
+                                        self.persist_path("controls.keymap");
                                     }
                                     menu::Hit::None => {}
                                 }
@@ -9916,25 +10186,36 @@ impl ApplicationHandler for App {
                     self.set_grab(true);
                     return; // the grab click doesn't fire
                 }
-                // In-flight cycle-ring rotation (remc2 PI:528-546):
-                // SHIFT+click = next spell on that button's ring,
-                // ALT+click = previous; the click is consumed (retail
-                // clears the MouseButtonState bit — no cast fires).
-                // ALT wins when both are down, as in retail's
-                // else-if order.
-                if down && (self.alt_held || self.shift_held) {
-                    let hand = match button {
-                        MouseButton::Left => 0u8,
-                        MouseButton::Right => 1u8,
-                        _ => return,
-                    };
-                    self.cycle_spell_ring(hand, self.alt_held);
+                // The flight arm, through the key map: a cast binding
+                // casts (or, with Shift/Alt, steps its hand's cycle ring
+                // — `cast_input`), a hold binding joins the held set,
+                // and a press binding fires its action.
+                let Some(m) = keymap::Mouse::of(button) else {
                     return;
+                };
+                let input = keymap::Input::Mouse(m);
+                if down {
+                    self.pressed.insert(input);
+                    self.refresh_held_keys();
                 }
-                match button {
-                    MouseButton::Left => self.fire_held = down,
-                    MouseButton::Right => self.fire_right_held = down,
-                    _ => {}
+                let km = &self.cfg.controls.keymap;
+                let (left, right) = (
+                    km.binds(keymap::Action::CastLeft, input),
+                    km.binds(keymap::Action::CastRight, input),
+                );
+                if left {
+                    self.cast_input(0, down);
+                }
+                if right {
+                    self.cast_input(1, down);
+                }
+                if down
+                    && !left
+                    && !right
+                    && let Some(a) = self.cfg.controls.keymap.resolve(input, self.key_mods())
+                    && a.kind() == keymap::Kind::Press
+                {
+                    self.mouse_press_action(a);
                 }
             }
             WindowEvent::MouseWheel { delta, .. } => {
@@ -10049,6 +10330,10 @@ impl ApplicationHandler for App {
                 self.shift_held = false;
                 self.ctrl_mod = false;
                 self.objective_held = false;
+                self.roster_held = false;
+                // Every key-up is lost with the focus: drop the holds.
+                self.pressed.clear();
+                self.refresh_held_keys();
             }
             // Returning focus re-applies the pointer mode the screen
             // wants: Windows clears cursor confinement across the
@@ -10079,19 +10364,49 @@ impl ApplicationHandler for App {
                 // stuck down. Alt+Enter must lead the plain-Enter arm
                 // (:4795) for the same reason it exists — otherwise the
                 // classic combo just opens the map book.
-                if matches!(
-                    event.physical_key,
-                    PhysicalKey::Code(KeyCode::AltLeft | KeyCode::AltRight)
-                ) {
-                    self.alt_held = down;
+                let code = match event.physical_key {
+                    PhysicalKey::Code(c) => Some(c),
+                    PhysicalKey::Unidentified(_) => None,
+                };
+                // The physical modifier latches — the chord state every
+                // binding resolves against. Retail accepts EITHER shift
+                // (scancodes 42/54 — :20467); the corpus takes used the
+                // right one. Ctrl is also MC1's right-hand quick-key
+                // chord, needed in every game and config.
+                match code {
+                    Some(KeyCode::AltLeft | KeyCode::AltRight) => self.alt_held = down,
+                    Some(KeyCode::ShiftLeft | KeyCode::ShiftRight) => self.shift_held = down,
+                    Some(KeyCode::ControlLeft | KeyCode::ControlRight) => self.ctrl_mod = down,
+                    _ => {}
                 }
-                // Hold-O = retail's on-demand objective box (MC2
-                // PlayerInput.cpp:393-98, scancode 0x18). A
-                // NON-CONSUMING latch like retail's poll — flight
-                // stays live under it; the draw site gates on MC2 +
-                // in-level.
-                if matches!(event.physical_key, PhysicalKey::Code(KeyCode::KeyO)) {
-                    self.objective_held = down;
+                // A release always leaves the held set — even under a
+                // modal that swallows the rest of the event.
+                if !down && let Some(c) = code {
+                    self.pressed.remove(&keymap::Input::Key(c));
+                    self.refresh_held_keys();
+                }
+                // The key section is waiting for a key: it takes this one
+                // (Esc cancels), before anything else can act on it.
+                if let Some(c) = code
+                    && self.menu.as_ref().is_some_and(|m| m.capturing())
+                {
+                    self.capture_key(c, down);
+                    return;
+                }
+                // Hold-to-show latches, NON-CONSUMING like retail's
+                // poll (flight stays live under them): the objective
+                // box (MC2 PlayerInput.cpp:393-98, scancode 0x18 = O)
+                // and the MC2 map's roster (Alt); the draw sites gate
+                // on MC2 + in-level.
+                if let Some(c) = code {
+                    let input = keymap::Input::Key(c);
+                    let km = &self.cfg.controls.keymap;
+                    if km.binds(keymap::Action::Objective, input) {
+                        self.objective_held = down;
+                    }
+                    if km.binds(keymap::Action::Roster, input) {
+                        self.roster_held = down;
+                    }
                 }
                 if down && self.alt_held && event.logical_key == Key::Named(NamedKey::Enter) {
                     // The launcher stays a window (see `resumed`).
@@ -10369,7 +10684,18 @@ impl ApplicationHandler for App {
                 // clock freezes, the renderer/UI stay live — and the
                 // options menu rides on it (MC2 puts its options
                 // behind pause too).
-                if down && event.physical_key == PhysicalKey::Code(KeyCode::KeyP) {
+                // The press's action in the key map — an exact chord
+                // first, else a tolerant action's bare key (see
+                // `keymap`). Releases resolve through `binds` instead.
+                let act = match code {
+                    Some(c) if down => self
+                        .cfg
+                        .controls
+                        .keymap
+                        .resolve(keymap::Input::Key(c), self.key_mods()),
+                    _ => None,
+                };
+                if act == Some(keymap::Action::Pause) {
                     self.toggle_menu();
                     return;
                 }
@@ -10381,8 +10707,7 @@ impl ApplicationHandler for App {
                 // coords-overlay toggle and option_key carries no
                 // shift test. `controls.preferences.disable_suicide_key`
                 // still swallows the press (no fall-through to bare K).
-                if down && self.shift_held && event.physical_key == PhysicalKey::Code(KeyCode::KeyK)
-                {
+                if act == Some(keymap::Action::Suicide) {
                     self.pending_suicide = !self.cfg.controls.preferences.disable_suicide_key;
                     return;
                 }
@@ -10393,8 +10718,7 @@ impl ApplicationHandler for App {
                 // retail's tester gate, ungated here like the other
                 // dev keys). Same shift-over-option-key placement as
                 // Shift+K: bare C is the crosshair toggle.
-                if down && self.shift_held && event.physical_key == PhysicalKey::Code(KeyCode::KeyC)
-                {
+                if act == Some(keymap::Action::WinLevel) {
                     self.pending_cheat = Some(mgc_formats::recover::Cheat::WinLevel);
                     self.mini_toast(".. CHEAT: win level");
                     return;
@@ -10406,10 +10730,8 @@ impl ApplicationHandler for App {
                 // Shift+digit equips), and a bare-letter toggle that
                 // also answers the shifted press SHADOWS it — see the
                 // cheat-row note on `option_key`.
-                if down
-                    && !self.shift_held
-                    && let PhysicalKey::Code(code) = event.physical_key
-                    && self.option_key(code)
+                if let Some(a) = act
+                    && self.option_action(a)
                 {
                     return;
                 }
@@ -10422,10 +10744,7 @@ impl ApplicationHandler for App {
                 // gameplay key retail still reads (PlayerInput.cpp
                 // :812-14, :936-38). Esc and the option keys are
                 // handled above; key-ups still pass so nothing sticks.
-                if down
-                    && self.player_down()
-                    && event.physical_key != PhysicalKey::Code(KeyCode::Space)
-                {
+                if down && self.player_down() && act != Some(keymap::Action::Respawn) {
                     return;
                 }
                 // The fullscreen-map toggle is a GAMEPLAY key. Without
@@ -10436,49 +10755,8 @@ impl ApplicationHandler for App {
                 // and releasing/locking the pointer on the startmap
                 // (reported on Windows; reachable on every platform,
                 // it only needs the dialog closed).
-                if down
-                    && self.screen == Screen::Level
-                    && event.logical_key == Key::Named(NamedKey::Enter)
-                {
-                    if let Some(r) = &mut self.renderer {
-                        let on = !r.map_view();
-                        r.set_map_view(on);
-                        // The screen-mode ding (sub_3DC90 :49072 —
-                        // sound 14 on EVERY mode switch, enter and
-                        // exit alike). While paused the request sits
-                        // in the mixer and flushes on unpause — the
-                        // retail deferred-ding quirk.
-                        self.ui_ding();
-                        if self.selector.map_book {
-                            // The BOOK map (retail MC1): the cursor is
-                            // freed for spell binding; closing returns
-                            // to mouse-look. Entering/leaving fixes
-                            // your ORIENTATION but not your velocity
-                            // (player ground truth; traced as EMERGENT
-                            // — map modes write no input, so the
-                            // steering filters decay ~×0.75/tick while
-                            // the target speed persists,
-                            // :49017-20/:49044). We recenter the
-                            // virtual stick; the sim's filters decay
-                            // on their own because tick_input sends
-                            // zero stick while the book is open.
-                            if on {
-                                self.set_grab(false);
-                                self.fire_held = false;
-                                self.fire_right_held = false;
-                            } else {
-                                self.set_grab(true);
-                            }
-                            self.stick = VirtualStick::default();
-                        }
-                        // The BOOKLESS map (retail MC2, player-ruled
-                        // 2026-07-24): the pointer stays GRABBED and
-                        // hidden — normal controls (mouse-look/stick,
-                        // fire, keys) remain fully live under the map;
-                        // the roster comes up on ALT, the selector on
-                        // CTRL (which frees the cursor while held).
-                        // Nothing to do on toggle.
-                    }
+                if self.screen == Screen::Level && act == Some(keymap::Action::Map) {
+                    self.toggle_map_view();
                     return;
                 }
                 // CTRL = the selector pane, hold-to-show / release-to-
@@ -10486,19 +10764,14 @@ impl ApplicationHandler for App {
                 // hijacks the pointer (grab off, OS cursor visible);
                 // closing cancels any live drag and returns to
                 // mouse-look unless the map screen keeps the cursor.
-                if matches!(
-                    event.physical_key,
-                    PhysicalKey::Code(KeyCode::ControlLeft | KeyCode::ControlRight)
-                ) {
-                    // The bare modifier first — the pane latch below
-                    // returns early, and it is not even armed in
-                    // default MC1, where the CTRL+digit chord lives.
-                    self.ctrl_mod = down;
-                }
-                if matches!(
-                    event.physical_key,
-                    PhysicalKey::Code(KeyCode::ControlLeft | KeyCode::ControlRight)
-                ) && self.pane.is_some()
+                // (The Ctrl MODIFIER latch lives at the top of the
+                // handler; this is the selector ACTION, Ctrl by default.)
+                if code.is_some_and(|c| {
+                    self.cfg
+                        .controls
+                        .keymap
+                        .binds(keymap::Action::SpellSelector, keymap::Input::Key(c))
+                }) && self.pane.is_some()
                 {
                     if down && !self.ctrl_held {
                         self.ctrl_held = true;
@@ -10553,60 +10826,43 @@ impl ApplicationHandler for App {
                 // Ours on top: BINDING from the book (retail assigns
                 // the +772 slots elsewhere). In the book, bind the
                 // hovered spell to the digit; in flight, equip it.
-                if down {
-                    if let PhysicalKey::Code(code) = event.physical_key {
-                        let digit = match code {
-                            KeyCode::Digit1 => Some(0),
-                            KeyCode::Digit2 => Some(1),
-                            KeyCode::Digit3 => Some(2),
-                            KeyCode::Digit4 => Some(3),
-                            KeyCode::Digit5 => Some(4),
-                            KeyCode::Digit6 => Some(5),
-                            KeyCode::Digit7 => Some(6),
-                            KeyCode::Digit8 => Some(7),
-                            KeyCode::Digit9 => Some(8),
-                            KeyCode::Digit0 => Some(9),
-                            _ => None,
-                        };
-                        if let Some(d) = digit {
-                            // Digit-binding needs a hovered BOOK cell;
-                            // the bookless map keeps flight semantics
-                            // (quick-equip), same as the rest of its
-                            // live controls.
-                            if self.book_open() && self.selector.map_book {
-                                if let Some(spell) = self.hovered {
-                                    // One spell ↔ one digit (retail:
-                                    // assigning a quick key unassigns
-                                    // the spell's previous one) — two
-                                    // slots holding the same spell
-                                    // would fight over the book's
-                                    // digit badge.
-                                    for b in self.quick_binds.iter_mut() {
-                                        if *b == Some(spell.0) {
-                                            *b = None;
-                                        }
-                                    }
-                                    self.quick_binds[d] = Some(spell.0);
-                                    println!(
-                                        "quick key {}: {}",
-                                        (d + 1) % 10,
-                                        spell.name_in(self.sim_game())
-                                    );
-                                    // A rebind is a preference, not
-                                    // progress: the campaign carry takes
-                                    // it now, so every save and the next
-                                    // MP game see it without a level won
-                                    // first. (In MP the campaign is
-                                    // parked — a rebind there stays in
-                                    // that game.)
-                                    self.quick_keys_changed();
+                if let Some(d) = act.and_then(keymap::Action::quick_slot) {
+                    // Digit-binding needs a hovered BOOK cell;
+                    // the bookless map keeps flight semantics
+                    // (quick-equip), same as the rest of its
+                    // live controls.
+                    if self.book_open() && self.selector.map_book {
+                        if let Some(spell) = self.hovered {
+                            // One spell ↔ one digit (retail:
+                            // assigning a quick key unassigns
+                            // the spell's previous one) — two
+                            // slots holding the same spell
+                            // would fight over the book's
+                            // digit badge.
+                            for b in self.quick_binds.iter_mut() {
+                                if *b == Some(spell.0) {
+                                    *b = None;
                                 }
-                            } else if let Some(spell) = self.quick_binds[d] {
-                                self.equip_spell(spell, u8::from(self.ctrl_mod));
                             }
-                            return;
+                            self.quick_binds[d] = Some(spell.0);
+                            println!(
+                                "quick key {}: {}",
+                                self.quick_key_name(d),
+                                spell.name_in(self.sim_game())
+                            );
+                            // A rebind is a preference, not
+                            // progress: the campaign carry takes
+                            // it now, so every save and the next
+                            // MP game see it without a level won
+                            // first. (In MP the campaign is
+                            // parked — a rebind there stays in
+                            // that game.)
+                            self.quick_keys_changed();
                         }
+                    } else if let Some(spell) = self.quick_binds[d] {
+                        self.equip_spell(spell, u8::from(self.ctrl_mod));
                     }
+                    return;
                 }
                 // Map zoom (`+`/`-`, main row or numpad): tighten or
                 // widen whichever map surface is showing — the
@@ -10616,21 +10872,13 @@ impl ApplicationHandler for App {
                 // ask 2026-08-07: the keys used to fall through to
                 // the radar from the map screen).
                 if down {
-                    let zoom = match event.physical_key {
-                        PhysicalKey::Code(KeyCode::Equal | KeyCode::NumpadAdd) => Some(0.8),
-                        PhysicalKey::Code(KeyCode::Minus | KeyCode::NumpadSubtract) => Some(1.25),
+                    let zoom = match act {
+                        Some(keymap::Action::ZoomIn) => Some(0.8),
+                        Some(keymap::Action::ZoomOut) => Some(1.25),
                         _ => None,
                     };
                     if let Some(factor) = zoom {
-                        if let Some(r) = &mut self.renderer {
-                            if r.map_view() {
-                                r.zoom_map_screen(factor);
-                                println!("map zoom: {:.2}x", r.map_screen_mag());
-                            } else {
-                                r.zoom_minimap(factor);
-                                println!("radar zoom: {:.0} tiles", r.minimap_zoom());
-                            }
-                        }
+                        self.zoom_maps(factor);
                         return;
                     }
                 }
@@ -10638,62 +10886,45 @@ impl ApplicationHandler for App {
                 // the shift branch :20496-501): razes the OWN castle
                 // one level per press — the castle-as-attack-spell
                 // enabler, at the price of the respawn point.
-                if down && self.shift_held && event.physical_key == PhysicalKey::Code(KeyCode::KeyL)
-                {
+                if act == Some(keymap::Action::Demolish) {
                     self.pending_demolish = true;
                     return;
                 }
-                let wasd = self.cfg.controls.preferences.bindings == config::Bindings::Wasd;
-                let k = &mut self.keys;
-                match event.physical_key {
-                    // Thrust/strafe keys by binding profile. Classic =
-                    // the original scheme (mouse aims, Up/Down arrows
-                    // accelerate/decelerate, Left/Right strafe); the
-                    // WASD profile keeps the arrows as enhanced-model
-                    // turn/pitch keys.
-                    PhysicalKey::Code(KeyCode::KeyW) if wasd => k.forward = down,
-                    PhysicalKey::Code(KeyCode::KeyS) if wasd => k.back = down,
-                    PhysicalKey::Code(KeyCode::KeyA) if wasd => k.left = down,
-                    PhysicalKey::Code(KeyCode::KeyD) if wasd => k.right = down,
-                    PhysicalKey::Code(KeyCode::ArrowUp) if !wasd => k.forward = down,
-                    PhysicalKey::Code(KeyCode::ArrowDown) if !wasd => k.back = down,
-                    PhysicalKey::Code(KeyCode::ArrowLeft) if !wasd => k.left = down,
-                    PhysicalKey::Code(KeyCode::ArrowRight) if !wasd => k.right = down,
-                    PhysicalKey::Code(KeyCode::ArrowLeft) => k.turn_left = down,
-                    PhysicalKey::Code(KeyCode::ArrowRight) => k.turn_right = down,
-                    PhysicalKey::Code(KeyCode::ArrowUp) => k.pitch_up = down,
-                    PhysicalKey::Code(KeyCode::ArrowDown) => k.pitch_down = down,
-                    // Extended-lift float on E/Q: Space is the
-                    // original's respawn/continue key and Shift
-                    // composes freely (Shift+L demolish, Shift+digit
-                    // equips).
-                    PhysicalKey::Code(KeyCode::KeyE) => k.up = down,
-                    PhysicalKey::Code(KeyCode::KeyQ) => k.down = down,
+                // The flight arm: HOLD bindings join the held set (the
+                // axes derive from it, so an action bound to two keys
+                // holds while either is down) and the edge actions fire.
+                let Some(c) = code else {
+                    return;
+                };
+                let input = keymap::Input::Key(c);
+                if down {
+                    self.pressed.insert(input);
+                }
+                self.refresh_held_keys();
+                for (action, hand) in [
+                    (keymap::Action::CastLeft, 0u8),
+                    (keymap::Action::CastRight, 1u8),
+                ] {
+                    if self.cfg.controls.keymap.binds(action, input) && !event.repeat {
+                        self.cast_input(hand, down);
+                    }
+                }
+                match act {
                     // Edge-triggered: the OS auto-repeat must not
                     // count as a second press, or a held Space
                     // revives on one tick and wins the level on the
                     // next (the MC1 win-exit takes a SECOND Space).
-                    PhysicalKey::Code(KeyCode::Space) => {
-                        if down && !event.repeat {
-                            self.pending_respawn = true;
-                        }
+                    Some(keymap::Action::Respawn) if !event.repeat => {
+                        self.pending_respawn = true;
                     }
-                    // Backspace = the retail MC2 full stop (action
-                    // 0x27): speeds zero, Speed spell dies, steering
-                    // recenters. Enhancement-class in MC1/HW. The
-                    // stick reset is retail's
-                    // SetCenterScreenForFlyAssistant mouse recenter
-                    // (EF:37965 → EF:44387).
-                    PhysicalKey::Code(KeyCode::Backspace) => {
-                        if down {
-                            self.pending_full_stop = true;
-                            self.stick = VirtualStick::default();
-                        }
-                    }
-                    // Retail accepts EITHER shift (scancodes 42/54 —
-                    // :20467); the corpus takes used the right one.
-                    PhysicalKey::Code(KeyCode::ShiftLeft | KeyCode::ShiftRight) => {
-                        self.shift_held = down;
+                    // The retail MC2 full stop (action 0x27): speeds
+                    // zero, Speed spell dies, steering recenters.
+                    // Enhancement-class in MC1/HW. The stick reset is
+                    // retail's SetCenterScreenForFlyAssistant mouse
+                    // recenter (EF:37965 → EF:44387).
+                    Some(keymap::Action::FullStop) => {
+                        self.pending_full_stop = true;
+                        self.stick = VirtualStick::default();
                     }
                     _ => {}
                 }
@@ -10878,7 +11109,6 @@ struct Args {
     /// CLI overrides of the `flight` tier enums; None = use config.
     thrust: Option<config::ThrustModel>,
     altitude: Option<config::AltitudeModel>,
-    bindings: Option<config::Bindings>,
     /// Write the overhead map as a PNG and exit (one pixel per tile,
     /// scaled by `map_scale`).
     map: Option<PathBuf>,
@@ -11016,7 +11246,6 @@ fn parse_args() -> Result<Args, String> {
     let mut dev_mode = false;
     let mut thrust = None;
     let mut altitude = None;
-    let mut bindings = None;
     let mut map = None;
     let mut map_scale = 4u32;
     let mut map_settle = 0u32;
@@ -11316,13 +11545,6 @@ fn parse_args() -> Result<Args, String> {
                     _ => return Err("--altitude needs classic|enhanced".into()),
                 });
             }
-            "--bindings" => {
-                bindings = Some(match it.next().as_deref() {
-                    Some("classic") => config::Bindings::Classic,
-                    Some("wasd") => config::Bindings::Wasd,
-                    _ => return Err("--bindings needs classic|wasd".into()),
-                });
-            }
             "--map" => {
                 map = Some(PathBuf::from(it.next().ok_or("--map needs a path")?));
             }
@@ -11495,7 +11717,6 @@ fn parse_args() -> Result<Args, String> {
         dev_mode,
         thrust,
         altitude,
-        bindings,
         map,
         map_scale,
         map_settle,
@@ -12747,6 +12968,7 @@ fn run_screenshot(
                     assets,
                     &loadout,
                     &[None; 10],
+                    &keymap::Keymap::default().quick_labels(),
                     true,
                     1280.0,
                     960.0,
@@ -13049,9 +13271,6 @@ pub fn game_main(event_loop: Option<EventLoop<()>>) -> std::process::ExitCode {
     }
     if let Some(v) = args.altitude {
         cfg.controls.models.altitude = v;
-    }
-    if let Some(v) = args.bindings {
-        cfg.controls.preferences.bindings = v;
     }
     if let Some(v) = args.spell_selector {
         cfg.gameplay.enhancement.spell_selector = v;
@@ -13541,10 +13760,24 @@ pub fn game_main(event_loop: Option<EventLoop<()>>) -> std::process::ExitCode {
     }
 
     println!("mgcarpet {}", env!("CARGO_PKG_VERSION"));
-    let move_keys = match cfg.controls.preferences.bindings {
-        config::Bindings::Classic => "Up/Down arrows accel/decel, Left/Right strafe",
-        config::Bindings::Wasd => "W/S accel/decel, A/D strafe",
+    // The key help reads the live key map, so a rebind shows here too.
+    let km = &cfg.controls.keymap;
+    let key = |a: keymap::Action| {
+        let labels: Vec<String> = km.get(a).iter().flatten().map(|b| b.label()).collect();
+        if labels.is_empty() {
+            "(unbound)".to_string()
+        } else {
+            labels.join("/")
+        }
     };
+    use keymap::Action as A;
+    let move_keys = format!(
+        "{} / {} accel/decel, {} / {} strafe",
+        key(A::ThrottleForward),
+        key(A::ThrottleBack),
+        key(A::StrafeLeft),
+        key(A::StrafeRight)
+    );
     match cfg.controls.models.thrust {
         config::ThrustModel::Classic => println!(
             "controls: classic (faithful) — mouse = stick (offset steers, recenter to fly straight),\n\
@@ -13559,24 +13792,51 @@ pub fn game_main(event_loop: Option<EventLoop<()>>) -> std::process::ExitCode {
     }
     if cfg.controls.models.altitude == config::AltitudeModel::Enhanced {
         println!(
-            "          E/Q set the desired altitude over terrain (the carpet drifts to it; \
-             capped 4 tiles up),"
+            "          {}/{} set the desired altitude over terrain (the carpet drifts to it; \
+             capped 4 tiles up),",
+            key(A::AltitudeUp),
+            key(A::AltitudeDown)
         );
     }
-    println!("          Backspace full-stops the carpet (speed + steering; MC2's stabilize key),");
-    println!("          Space respawns after death (at your castle; no castle = level restart),");
-    println!("          Shift+K is the retail suicide key (both games),");
-    println!("          Shift+L demolishes your own castle one level per press,");
-    println!("          LMB/RMB cast the equipped hand's spell (hold = channel),");
+    println!(
+        "          {} full-stops the carpet (speed + steering; MC2's stabilize key),",
+        key(A::FullStop)
+    );
+    println!(
+        "          {} respawns after death (at your castle; no castle = level restart),",
+        key(A::Respawn)
+    );
+    println!(
+        "          {} is the retail feign-death key (both games),",
+        key(A::Suicide)
+    );
+    println!(
+        "          {} demolishes your own castle one level per press,",
+        key(A::Demolish)
+    );
+    println!(
+        "          {} / {} cast the equipped hand's spell (hold = channel),",
+        key(A::CastLeft),
+        key(A::CastRight)
+    );
     if selector.map_book {
-        println!("          Enter opens the book: click a spell with LMB/RMB to equip,");
+        println!(
+            "          {} opens the book: click a spell with LMB/RMB to equip,",
+            key(A::Map)
+        );
     } else {
-        println!("          Enter opens the map screen,");
+        println!("          {} opens the map screen,", key(A::Map));
     }
     if selector.ctrl_pane {
-        println!("          hold Ctrl for the spell selector: click LMB/RMB to equip a hand,");
+        println!(
+            "          hold {} for the spell selector: click LMB/RMB to equip a hand,",
+            key(A::SpellSelector)
+        );
     }
-    println!("          hover + 1-9,0 binds a quick key (in flight: equip, Shift = right hand),");
+    println!(
+        "          hover + the quick keys bind a spell (in flight: equip, Ctrl = right hand),"
+    );
+    println!("          the keys are remappable on the options menu's CONTROLS tab,");
     println!("          Esc twice quits.");
 
     // The structured options summary: every toggle, its current value,

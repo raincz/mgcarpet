@@ -157,7 +157,6 @@ const SECTIONS: &[Section] = &[
         title: "CONTROLS",
         note: None,
         entries: &[
-            setting("--bindings classic|wasd", "controls.preferences.bindings"),
             setting("--thrust classic|enhanced", "controls.models.thrust"),
             setting("--altitude classic|enhanced", "controls.models.altitude"),
             setting(

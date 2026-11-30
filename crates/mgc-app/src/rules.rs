@@ -152,7 +152,7 @@ mod tests {
         assert_eq!(pin_of("render.preference.fog_distance"), Some(Pin::Fair));
         assert_eq!(pin_of("render.preference.fog_distance_x"), None);
         assert_eq!(pin_of("gameplay.enhancement.spell_selector"), None);
-        assert_eq!(pin_of("controls.preferences.bindings"), None);
+        assert_eq!(pin_of("controls.keymap"), None);
         assert_eq!(pin_of("render.debug.fps"), None);
     }
 

@@ -331,7 +331,6 @@ pub struct PresetGroup {
 pub const CONTROLS_PRESET: PresetGroup = PresetGroup {
     cfg_path: "controls.preset",
     members: &[
-        "controls.preferences.bindings",
         "controls.preferences.mouse_sensitivity_x",
         "controls.preferences.invert_y",
         "controls.preferences.autofire",
@@ -339,11 +338,10 @@ pub const CONTROLS_PRESET: PresetGroup = PresetGroup {
         "controls.models.altitude",
     ],
     apply: |c, p| {
-        use crate::config::{AltitudeModel, Bindings, ThrustModel};
+        use crate::config::{AltitudeModel, ThrustModel};
         let (prefs, models) = (&mut c.controls.preferences, &mut c.controls.models);
         match p {
             Preset::Enhanced => {
-                prefs.bindings = Bindings::Wasd;
                 prefs.mouse_sensitivity_x = 1.0;
                 prefs.invert_y = false;
                 prefs.autofire = true;
@@ -351,7 +349,6 @@ pub const CONTROLS_PRESET: PresetGroup = PresetGroup {
                 models.altitude = AltitudeModel::Enhanced;
             }
             Preset::Classic => {
-                prefs.bindings = Bindings::Classic;
                 prefs.mouse_sensitivity_x = 0.5;
                 prefs.invert_y = true;
                 prefs.autofire = false;
@@ -1533,44 +1530,13 @@ pub fn registry() -> Vec<Spec> {
                     }
                 },
                 descs: &[
-                    "WASD, mouse look, hold to fly, float keys (default)",
-                    "Retail controls: arrow keys, flight-stick mouse",
+                    "Mouse look, hold to fly, float keys (default)",
+                    "Retail controls: speed steps, flight-stick mouse",
                     "The options below match neither preset",
                 ],
             },
         },
         // ---- controls · preferences -------------------------------------
-        Spec {
-            domain: Controls,
-            group: "controls · preferences",
-            label: "bindings",
-            class: Preference,
-            key: None,
-            cli: Some("--bindings"),
-            cfg_path: "controls.preferences.bindings",
-            read: |c| Val::Choice {
-                cur: match c.controls.preferences.bindings {
-                    crate::config::Bindings::Classic => 0,
-                    crate::config::Bindings::Wasd => 1,
-                },
-                faithful: 0,
-                variants: &["classic", "wasd"],
-            },
-            desc: "Sets which keys move the carpet.",
-            ctl: Ctl::Choice {
-                set: |c, i| {
-                    c.controls.preferences.bindings = if i == 0 {
-                        crate::config::Bindings::Classic
-                    } else {
-                        crate::config::Bindings::Wasd
-                    }
-                },
-                descs: &[
-                    "Retail keys: arrows speed up, slow down, strafe",
-                    "W/S fly forward and back, A/D strafe",
-                ],
-            },
-        },
         Spec {
             domain: Controls,
             group: "controls · preferences",
@@ -1720,11 +1686,14 @@ pub fn registry() -> Vec<Spec> {
                 on: c.controls.preferences.disable_suicide_key,
                 faithful: false,
             },
-            desc: "Disables the Shift+K suicide key, which is easy to hit by accident next to \
-                   Shift+L.",
+            desc: "Disables the feign-death key (Shift+K by default), which is easy to hit by \
+                   accident next to the demolish key.",
             ctl: Ctl::Toggle {
                 set: |c, v| c.controls.preferences.disable_suicide_key = v,
-                descs: ["Shift+K kills you (default)", "Shift+K does nothing"],
+                descs: [
+                    "The feign-death key drops you (default)",
+                    "The feign-death key does nothing",
+                ],
             },
         },
         Spec {
