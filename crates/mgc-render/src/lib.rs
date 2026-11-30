@@ -3966,6 +3966,38 @@ impl Renderer {
         self.map_view
     }
 
+    /// The map screen's live world viewport, `[x, y, w, h]` in screen
+    /// px — `None` off the map screen. Overlays anchored in the world
+    /// (crosshair, name tags) project into it with [`world_to_rect`].
+    pub fn map_view_rect(&self) -> Option<[f32; 4]> {
+        if !self.map_view {
+            return None;
+        }
+        let (w, hpx) = self.size();
+        let r = self.map_view_rect_at(w, hpx);
+        Some([r.0 as f32, r.1 as f32, r.2 as f32, r.3 as f32])
+    }
+
+    /// The world viewport = the right column above the spellbook. In
+    /// MC1 its BOTTOM recedes by BOOK_GAP above the spellbook top so a
+    /// 2px black gap separates them — the horizontal bar of the "T"
+    /// demarcation (the gap comes out of the live view, not the
+    /// spellbook). MC2 has no spellbook: the view runs the full pane
+    /// height (EF:21804).
+    fn map_view_rect_at(&self, w: u32, hpx: u32) -> (u32, u32, u32, u32) {
+        let f = HudFrame::new(w as f32, hpx as f32);
+        let col_x = f.rx(BOOK_SPELL_X);
+        (
+            col_x as u32,
+            0u32,
+            (f.w - col_x) as u32,
+            match self.map_layout {
+                MapScreenLayout::Mc1Book => (f.by(BOOK_SPELL_Y) - f.len(BOOK_GAP)).max(0.0) as u32,
+                MapScreenLayout::Mc2Split => f.by(MC2_MAP_VIEW_H) as u32,
+            },
+        )
+    }
+
     /// Select the map screen's topology (MC1 book vs MC2 split); set
     /// once at level load from the game + `spell_selector` resolution.
     pub fn set_map_layout(&mut self, layout: MapScreenLayout) {
@@ -6274,15 +6306,7 @@ impl Renderer {
         // "T" demarcation (the gap comes out of the live view, not the
         // spellbook). MC2 has no spellbook: the view runs the full pane
         // height (EF:21804).
-        let view_rect = (
-            col_x as u32,
-            0u32,
-            (f.w - col_x) as u32,
-            match self.map_layout {
-                MapScreenLayout::Mc1Book => (f.by(BOOK_SPELL_Y) - f.len(BOOK_GAP)).max(0.0) as u32,
-                MapScreenLayout::Mc2Split => pane_bottom as u32,
-            },
-        );
+        let view_rect = self.map_view_rect_at(w, hpx);
         // The map pane: origin at the screen corner, right edge receding
         // by BOOK_GAP from the column (the vertical bar of the "T").
         let map_pane = (
@@ -6345,8 +6369,13 @@ impl Renderer {
         // viewport's sub-rect would need its own transform) and never
         // on caves (no open water; the ceiling pass would mirror
         // nonsense). Only water levels animate (wave_mode!=0).
+        // The map screen's side view reflects too (player ruling
+        // 2026-11-30: it renders with every detail the options set —
+        // retail's reduced side view was a speed relic). The mirror UV
+        // is derived from NDC (`view_proj`), not pixels, and the
+        // mirror pass shares the side view's projection, so the
+        // sub-rect viewport samples the right texel unchanged.
         let sheen_active = self.reflections
-            && !self.map_view
             && self.wave_mode != 0
             && self.ceiling_bind_group.is_none()
             && self.mirror_bind_group.is_some();
@@ -7444,6 +7473,46 @@ pub fn world_to_screen(
     ))
 }
 
+/// [`world_to_screen`] for the MAP SCREEN's side view (`rect` = the
+/// [`Renderer::map_view_rect`]): projected exactly as that view renders
+/// — the rect's own aspect at the camera's unadjusted vertical FOV —
+/// and returned in screen px, or `None` when it falls outside the rect.
+pub fn world_to_rect(
+    cam: &CameraView,
+    rect: [f32; 4],
+    x: f32,
+    alt: f32,
+    z: f32,
+) -> Option<(f32, f32)> {
+    let full = MAP_TILES as f32;
+    let wrapn = |p: f32, c: f32| {
+        let mut d = p - c;
+        if d > full / 2.0 {
+            d -= full;
+        }
+        if d < -full / 2.0 {
+            d += full;
+        }
+        c + d
+    };
+    let [rx, ry, rw, rh] = rect;
+    if rw < 1.0 || rh < 1.0 {
+        return None;
+    }
+    let m = camera_matrix(cam, rw / rh);
+    let v = [wrapn(x, cam.x), alt, wrapn(z, cam.z), 1.0];
+    let clip = |r: usize| m[0][r] * v[0] + m[1][r] * v[1] + m[2][r] * v[2] + m[3][r];
+    let w = clip(3);
+    if w <= 0.05 {
+        return None;
+    }
+    let (sx, sy) = (
+        rx + (clip(0) / w * 0.5 + 0.5) * rw,
+        ry + (0.5 - clip(1) / w * 0.5) * rh,
+    );
+    (sx >= rx && sx < rx + rw && sy >= ry && sy < ry + rh).then_some((sx, sy))
+}
+
 fn camera_matrix(cam: &CameraView, aspect: f32) -> [[f32; 4]; 4] {
     let (right, up, fwd) = camera_basis(cam);
     let eye = [cam.x, cam.y, cam.z];
@@ -7481,6 +7550,49 @@ fn camera_matrix(cam: &CameraView, aspect: f32) -> [[f32; 4]; 4] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The map screen's side-view projection: a point dead ahead lands
+    /// at the rect's centre; with the rect covering a 4:3 window it
+    /// agrees with the window projection (the flight FOV rule is the
+    /// identity at 4:3); points outside the rect are rejected.
+    #[test]
+    fn world_to_rect_frames_like_the_side_view() {
+        let cam = CameraView {
+            x: 100.0,
+            y: 5.0,
+            z: 100.0,
+            yaw: 0.0,
+            pitch: 0.0,
+            roll: 0.0,
+            fov_y: 60f32.to_radians(),
+        };
+        // Heading 0 looks toward -z.
+        let rect = [384.0, 0.0, 256.0, 192.0];
+        let (sx, sy) = world_to_rect(&cam, rect, 100.0, 5.0, 90.0).unwrap();
+        assert!(
+            (sx - 512.0).abs() < 0.5 && (sy - 96.0).abs() < 0.5,
+            "({sx}, {sy})"
+        );
+        let full = [0.0, 0.0, 640.0, 480.0];
+        for p in [(103.0, 6.0, 92.0), (97.5, 4.0, 95.0)] {
+            let a = world_to_rect(&cam, full, p.0, p.1, p.2).unwrap();
+            let b = world_to_screen(&cam, 640.0, 480.0, p.0, p.1, p.2).unwrap();
+            assert!(
+                (a.0 - b.0).abs() < 0.01 && (a.1 - b.1).abs() < 0.01,
+                "{a:?} vs {b:?}"
+            );
+        }
+        assert_eq!(
+            world_to_rect(&cam, rect, 130.0, 5.0, 95.0),
+            None,
+            "far right: off the rect"
+        );
+        assert_eq!(
+            world_to_rect(&cam, rect, 100.0, 5.0, 110.0),
+            None,
+            "behind the camera"
+        );
+    }
 
     /// The Beyond-Sight area field: a trap fills the red channel, an
     /// effector the blue; solid at the centre, gone a feather past the

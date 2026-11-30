@@ -8953,7 +8953,18 @@ impl App {
             // jar's spell icon over it in the main view (the
             // map stamps are the other half). No fancy UI —
             // the raw icon on a dark slab, health-bar style.
-            if self.cfg.render.enhancement.expose_jar_spells && !self.book_open() {
+            // World-anchored overlays (jar icons, rival tags, the
+            // crosshair) project into whatever shows the world: the
+            // window, or on the map screen the side view's rect —
+            // framed as that view renders and clipped to it (player
+            // ruling 2026-11-30: the side view keeps every detail; only
+            // the HUD-type UI stays off it).
+            let side_view = self.renderer.as_ref().and_then(|r| r.map_view_rect());
+            let project = |x: f32, alt: f32, z: f32| match side_view {
+                Some(r) => mgc_render::world_to_rect(&cam, r, x, alt, z),
+                None => mgc_render::world_to_screen(&cam, size.0, size.1, x, alt, z),
+            };
+            if self.cfg.render.enhancement.expose_jar_spells {
                 if let Some(u) = &sess.level.ui {
                     for &(x, alt, z, spell) in &self.jar_markers {
                         // The fog-wall cut: overlays must not
@@ -8968,9 +8979,7 @@ impl App {
                             continue;
                         };
                         let Some(st) = u.map_stamp(id) else { continue };
-                        let Some((sx, sy)) =
-                            mgc_render::world_to_screen(&cam, size.0, size.1, x, alt + 0.6, z)
-                        else {
+                        let Some((sx, sy)) = project(x, alt + 0.6, z) else {
                             continue;
                         };
                         let s = ui::HudFrame::new(size.0, size.1).s.max(1.0);
@@ -9004,7 +9013,7 @@ impl App {
             // skipped, and beyond the fog wall nothing draws, hence
             // the fog cut. MC1 shows these only under the
             // rival_tags=on opt-in (retail MC1 has no such tag).
-            if self.cfg.render.preference.rival_tags.resolve(is_mc2) && !self.book_open() {
+            if self.cfg.render.preference.rival_tags.resolve(is_mc2) {
                 if let Some(u) = &sess.level.ui {
                     if u.has_font() && !self.rival_tags_cur.is_empty() {
                         let colors = entities::roster_team_colors(
@@ -9063,14 +9072,8 @@ impl App {
                                 .as_ref()
                                 .and_then(|rd| rd.sprite_top(&cam, x, alt, z))
                                 .unwrap_or([0.0, WIZ_TOP, 0.0]);
-                            let Some((sx, sy)) = mgc_render::world_to_screen(
-                                &cam,
-                                size.0,
-                                size.1,
-                                x + top[0],
-                                alt + top[1],
-                                z + top[2],
-                            ) else {
+                            let Some((sx, sy)) = project(x + top[0], alt + top[1], z + top[2])
+                            else {
                                 continue;
                             };
                             // Retail bails when the anchor leaves the
@@ -9106,7 +9109,6 @@ impl App {
             // The filmed MC2 exit has left the eye and the controls
             // are seized — nothing to aim.
             if (want_cross || want_hints)
-                && !self.book_open()
                 && self.fancy_exit_t.is_none()
                 && vitals.state == mgc_sim::engine::world::LifeState::Alive
             {
@@ -9143,10 +9145,7 @@ impl App {
                 // The acquire range: 5120 units = 20 tiles.
                 const AIM_D: f32 = 20.0;
                 let neutral = if want_cross {
-                    mgc_render::world_to_screen(
-                        &cam,
-                        size.0,
-                        size.1,
+                    project(
                         eye.x + sy * cp * AIM_D,
                         eye.y + sp * AIM_D,
                         eye.z - cyaw * cp * AIM_D,
@@ -9166,7 +9165,7 @@ impl App {
                             if fog_cut(&cam, l.x, l.alt, l.z, fog_wall) {
                                 return None;
                             }
-                            mgc_render::world_to_screen(&cam, size.0, size.1, l.x, l.alt, l.z)
+                            project(l.x, l.alt, l.z)
                         })
                     })
                 } else {
