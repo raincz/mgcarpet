@@ -1270,6 +1270,12 @@ pub fn short_key(label: &str) -> String {
         .replace("Mouse ", "M")
         .replace("Left ", "L")
         .replace("Right ", "R")
+        // Pad chords (the PlayStation names run long).
+        .replace("View+", "V+")
+        .replace("Share+", "Sh+")
+        .replace("Triangle", "Tri")
+        .replace("Circle", "Circ")
+        .replace("Square", "Sq")
 }
 
 /// Book screen quads + the display slot under the cursor (if any).
@@ -3520,6 +3526,7 @@ pub fn hotbar_quads(
     cursor: Option<(f32, f32)>,
     raised: bool,
     drag: Option<usize>,
+    pick: Option<usize>,
     team: Option<([f32; 4], [f32; 4])>,
 ) -> (Vec<UiQuad>, Option<usize>) {
     let g = PaneGeom::new(assets, pane, w, h);
@@ -3546,7 +3553,7 @@ pub fn hotbar_quads(
                     s,
                     r,
                     mana_c,
-                    hover == Some(i) || lifted,
+                    hover == Some(i) || lifted || pick == Some(i),
                 );
             }
             _ => {
@@ -3591,6 +3598,16 @@ pub fn hotbar_quads(
     };
     for (i, &r) in rects.iter().enumerate() {
         draw(&mut quads, i, r, false);
+    }
+    // The hotbar PICK (the pad's bumpers / the hotbar_prev/next keys): a
+    // bright frame around the key the next cast press will equip.
+    if let Some(r) = pick.and_then(|i| rects.get(i)) {
+        let t = fs.max(1.0);
+        let ink = [1.0, 0.85, 0.4, 1.0];
+        quads.push(solid([r[0] - t, r[1] - t, r[2] + 2.0 * t, t], ink));
+        quads.push(solid([r[0] - t, r[1] + r[3], r[2] + 2.0 * t, t], ink));
+        quads.push(solid([r[0] - t, r[1], t, r[3]], ink));
+        quads.push(solid([r[0] + r[2], r[1], t, r[3]], ink));
     }
     if let (Some(i), Some(c)) = (drag, cursor) {
         let r = rects[i];

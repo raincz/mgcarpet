@@ -758,6 +758,12 @@ pub struct RenderDebug {
     /// the entity-pressure diagnosis instrument (effect leaks,
     /// pool-exhaustion anomalies).
     pub entities: bool,
+    /// The input overlay (player idea 2026-12-01): every key and mouse
+    /// button physically down, and — with a gamepad — its buttons, the
+    /// raw stick and trigger readings and the flight values made from
+    /// them, in the bottom-right corner above the fps line. The input
+    /// debugging instrument: read the numbers off a misbehaving pad.
+    pub inputs: bool,
 }
 
 // ===========================================================================
@@ -774,8 +780,44 @@ pub struct ControlsConfig {
     /// old `preferences.bindings` profile, whose two layouts both fly
     /// by default now (player ruling 2026-11-29).
     pub keymap: crate::keymap::Keymap,
+    /// The pad map: every action's gamepad binding (`crate::keymap::
+    /// Padmap`, the key section's Pad column; player design
+    /// 2026-11-30). The sticks' analog roles are not bindings.
+    pub padmap: crate::keymap::Padmap,
+    /// The gamepad sticks' feel (`crate::pad`).
+    pub pad: PadPreferences,
     /// The flight-control tiers.
     pub models: ControlModels,
+}
+
+/// The gamepad sticks (player design 2026-11-30). The LEFT stick flies
+/// (its deflection is the speed and strafe — centred is a stop), the
+/// RIGHT stick aims (enhanced steering: it moves the chased heading at
+/// a rate; classic: it IS the virtual stick). Pure preferences.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PadPreferences {
+    /// The radial deadzone both sticks ignore, 0.0..0.5 of full
+    /// deflection (worn sticks rest off-centre).
+    pub deadzone: f32,
+    /// Right-stick aim speed multiplier (1.0 = default).
+    pub aim_sensitivity: f32,
+    /// Swap the sticks' roles (left aims, right flies).
+    pub swap_sticks: bool,
+    /// Invert the right stick's vertical: up = nose DOWN, like a
+    /// flight stick. Off = up looks up.
+    pub invert_y: bool,
+}
+
+impl Default for PadPreferences {
+    fn default() -> Self {
+        PadPreferences {
+            deadzone: 0.15,
+            aim_sensitivity: 1.0,
+            swap_sticks: false,
+            invert_y: false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1788,7 +1830,7 @@ fn merge(base: &mut serde_json::Value, overlay: serde_json::Value) {
 /// renamed, retyped or its default changes, so stale generated
 /// baselines regenerate instead of feeding outdated values/shapes
 /// into the merge.
-const DEFAULTS_VERSION: u64 = 53;
+const DEFAULTS_VERSION: u64 = 56;
 
 /// Generate the defaults baseline so every option is spelled out and
 /// discoverable. Regenerates automatically when its `_version` stamp

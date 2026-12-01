@@ -1209,6 +1209,7 @@ pub(crate) fn port_input_from(i: &FlightInput) -> PortInput {
         respawn: i.respawn,
         demolish: i.demolish,
         barrel_roll: i.barrel_roll,
+        analog: i.analog,
         raw_dx: i.raw_dx,
         mc1_move_byte: i.mc1_move_byte,
         mc2_cmd_speed: i.mc2_cmd_speed,
@@ -1244,6 +1245,7 @@ pub(crate) fn flight_input_from(p: &PortInput) -> FlightInput {
         // driver sets or an MC2 re-record cannot reproduce itself.
         suicide: p.suicide,
         barrel_roll: p.barrel_roll,
+        analog: p.analog,
         raw_dx: p.raw_dx,
         mc1_move_byte: p.mc1_move_byte,
         mc2_cmd_speed: p.mc2_cmd_speed,
@@ -2047,6 +2049,7 @@ mod tests {
             demolish: true,
             suicide: true,
             barrel_roll: true,
+            analog: true,
             raw_dx: -9,
             mc1_move_byte: Some(0x2A),
             mc2_cmd_speed: Some(-1234),
@@ -2058,6 +2061,7 @@ mod tests {
         assert_eq!(got.mc2_cmd_speed, want.mc2_cmd_speed, "MC2 cruise lane");
         assert_eq!(got.mc2_park, want.mc2_park, "MC2 park lane");
         assert_eq!(got.suicide, want.suicide, "Shift+K");
+        assert_eq!(got.analog, want.analog, "the pad stick lane");
         assert_eq!(got.mc1_move_byte, want.mc1_move_byte);
         assert_eq!(got.mc2_select, want.mc2_select);
         assert_eq!(got.spell_ring, want.spell_ring);

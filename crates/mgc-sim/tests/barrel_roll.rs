@@ -93,6 +93,7 @@ const ROLL: FlightInput = FlightInput {
     demolish: false,
     suicide: false,
     barrel_roll: true,
+    analog: false,
     raw_dx: 0,
     mc1_move_byte: None,
     mc2_cmd_speed: None,

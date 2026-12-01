@@ -27,6 +27,9 @@ serde_json = "1"
 base64 = "0.22"
 zstd = "0.13"
 mgc-audio = { version = "0.1.0", path = "../mgc-audio" }
+# Gamepads (`pad.rs`): Win/Linux/macOS backends + SDL's controller
+# database, so nearly every pad reports the standard layout.
+gilrs = "0.11"
 
 # X11 only: the boot-grab focus hammer. winit's `focus_window` merely
 # petitions the WM (`_NET_ACTIVE_WINDOW`, timestamp 0), which

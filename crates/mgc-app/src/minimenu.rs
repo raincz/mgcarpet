@@ -88,6 +88,9 @@ pub struct MiniMenu {
     pub slots: Vec<SlotInfo>,
     /// The netplay face: Options and Leave, no slots.
     pub net: bool,
+    /// The gamepad focus: a row of the current face; `None` in pointer
+    /// mode (player design 2026-12-01).
+    pub focus: Option<usize>,
 }
 
 impl Default for MiniMenu {
@@ -96,6 +99,7 @@ impl Default for MiniMenu {
             mode: Mode::Root,
             slots: Vec::new(),
             net: false,
+            focus: None,
         }
     }
 }
@@ -117,6 +121,47 @@ impl MiniMenu {
     pub fn reset_to_root(&mut self) {
         self.mode = Mode::Root;
         self.slots = Vec::new();
+        self.focus = self.focus.map(|_| 0);
+    }
+
+    /// How many interactive rows the current face has.
+    fn row_count(&self) -> usize {
+        match self.mode {
+            Mode::Root => root_rows(self).len(),
+            Mode::Slots { .. } => self.slots.len() + 1,
+        }
+    }
+
+    /// Move the gamepad focus `delta` rows (clamped; the first move
+    /// from pointer mode lands on the top row).
+    pub fn focus_step(&mut self, delta: i32) {
+        let n = self.row_count() as i32;
+        self.focus = Some(match self.focus {
+            None => 0,
+            Some(f) => (f as i32 + delta).clamp(0, (n - 1).max(0)) as usize,
+        });
+    }
+
+    /// What pressing the focused row means.
+    pub fn focused_hit(&self) -> Hit {
+        let Some(f) = self.focus else {
+            return Hit::None;
+        };
+        row_hit(self, f)
+    }
+}
+
+/// The action behind row `row` of the current face.
+fn row_hit(m: &MiniMenu, row: usize) -> Hit {
+    match m.mode {
+        Mode::Root => root_rows(m).get(row).copied().unwrap_or(Hit::None),
+        Mode::Slots { .. } => {
+            if row < m.slots.len() {
+                Hit::Slot(row)
+            } else {
+                Hit::Back
+            }
+        }
     }
 }
 
@@ -233,16 +278,7 @@ pub fn hit_test(assets: &UiAssets, m: &MiniMenu, w: f32, h: f32, cursor: (f32, f
     }
     let row = (0..l.rows).find(|&i| inside(row_rect(&l, i), cursor));
     let Some(row) = row else { return Hit::None };
-    match m.mode {
-        Mode::Root => root_rows(m).get(row).copied().unwrap_or(Hit::None),
-        Mode::Slots { .. } => {
-            if row < m.slots.len() {
-                Hit::Slot(row)
-            } else {
-                Hit::Back
-            }
-        }
-    }
+    row_hit(m, row)
 }
 
 /// The panel's heading, or None when it would say nothing useful.
@@ -327,8 +363,20 @@ pub fn draw(assets: &UiAssets, m: &MiniMenu, w: f32, h: f32, cursor: (f32, f32))
 
     let row_text = |quads: &mut Vec<UiQuad>, i: usize, text: &str, ink: [f32; 4]| {
         let r = row_rect(&l, i);
-        if inside(r, cursor) {
+        if inside(r, cursor) || m.focus == Some(i) {
             quads.push(crate::ui::solid(r, ROW_HOVER_BG));
+        }
+        if m.focus == Some(i) {
+            // The gamepad focus: the hotbar pick's amber frame.
+            let t = 2.0 * s;
+            for e in [
+                [r[0], r[1], r[2], t],
+                [r[0], r[1] + r[3] - t, r[2], t],
+                [r[0], r[1], t, r[3]],
+                [r[0] + r[2] - t, r[1], t, r[3]],
+            ] {
+                quads.push(crate::ui::solid(e, [1.0, 0.85, 0.4, 1.0]));
+            }
         }
         quads.extend(assets.text_quads(text, r[0] + pad, r[1] + (l.row_h - l.lh) * 0.5, ink, l.fs));
     };

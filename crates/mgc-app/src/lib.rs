@@ -29,6 +29,7 @@ mod menu;
 mod minimenu;
 mod movie;
 mod net;
+mod pad;
 mod paths;
 mod replay;
 mod rules;
@@ -2689,6 +2690,38 @@ struct App {
     /// it reaches the flight arm (a modal swallows it, as before); a
     /// release always leaves, so nothing sticks behind a modal.
     pressed: std::collections::HashSet<keymap::Input>,
+    /// The gamepad layer (`pad.rs`): polled once per frame.
+    pad: pad::PadInput,
+    /// A pad long-press waiting out [`keymap::LONG_PRESS`]: the action,
+    /// its pad input, when it went down. Fires once, then clears.
+    pad_long: Option<(keymap::Action, keymap::Pad, std::time::Instant)>,
+    /// The hotbar PICK (`hotbar_prev`/`hotbar_next`, the pad's bumpers):
+    /// the key the next cast press equips into its hand, and when the
+    /// pick was last moved (it lapses after [`HOTBAR_PICK_LAPSE`]).
+    hotbar_pick: Option<(usize, std::time::Instant)>,
+    /// The barrel-roll action pressed since the last tick (a pad
+    /// button; the keyboard's both-strafes edge is detected in
+    /// `tick_input`).
+    pending_barrel_roll: bool,
+    /// A held menu direction on the pad: (step, its input, when it
+    /// next repeats).
+    pad_nav_held: Option<(menu::Nav, keymap::Pad, std::time::Instant)>,
+    /// Every key and mouse button physically down, straight from the
+    /// window events (the input overlay — `pressed` only holds what
+    /// reached the flight arm).
+    raw_down: std::collections::BTreeSet<String>,
+    /// The last tick's stick values as the flight used them: (move
+    /// x, move y, aim x, aim y), after deadzone, rim and curve.
+    pad_used: (f32, f32, f32, f32),
+    /// The left stick owns the movement axes: set when it leaves the
+    /// deadzone, cleared when a movement KEY is pressed — so a resting
+    /// pad never pins a keyboard player's classic throttle to zero,
+    /// while letting go of the stick is a stop.
+    pad_move_live: bool,
+    /// The right stick owns the classic virtual stick (same handover
+    /// with the mouse): set when it leaves the deadzone, cleared once
+    /// it is back at the centre (where it parked the stick).
+    pad_aim_live: bool,
     /// The MC2 map's roster latch (`keymap::Action::Roster`, Alt by
     /// default) — apart from `alt_held`, the Alt MODIFIER.
     roster_held: bool,
@@ -3039,6 +3072,15 @@ impl App {
             ctrl_mod: false,
             alt_held: false,
             pressed: std::collections::HashSet::new(),
+            pad: pad::PadInput::new(),
+            pad_long: None,
+            hotbar_pick: None,
+            pending_barrel_roll: false,
+            pad_nav_held: None,
+            raw_down: std::collections::BTreeSet::new(),
+            pad_used: (0.0, 0.0, 0.0, 0.0),
+            pad_move_live: false,
+            pad_aim_live: false,
             roster_held: false,
             last_frame: std::time::Instant::now(),
             accumulator: 0.0,
@@ -4182,6 +4224,9 @@ impl App {
                 self.pending_suicide = !self.cfg.controls.preferences.disable_suicide_key;
             }
             A::Demolish => self.pending_demolish = true,
+            A::BarrelRoll => self.pending_barrel_roll = true,
+            A::HotbarPrev => self.hotbar_step(false),
+            A::HotbarNext => self.hotbar_step(true),
             A::WinLevel if self.cfg.menu.advanced => {
                 self.pending_cheat = Some(mgc_formats::recover::Cheat::WinLevel);
                 self.mini_toast(".. CHEAT: win level");
@@ -4205,6 +4250,279 @@ impl App {
         )
     }
 
+    /// Open the selector pane (the CTRL hold's press; the pad's
+    /// toggle). Opening hijacks the pointer: grab off, cursor on the
+    /// pane.
+    fn open_selector(&mut self) {
+        if self.ctrl_held {
+            return;
+        }
+        self.ctrl_held = true;
+        self.ctrl_grab_restore = self.grabbed;
+        if self
+            .session
+            .as_deref()
+            .is_some_and(|s| s.level.ui.is_some())
+        {
+            self.set_grab(false);
+            self.fire_held = false;
+            self.fire_right_held = false;
+            // Retail puts the cursor ON the pane.
+            let c = self.selector_center();
+            self.confine_selector_pointer(c);
+        }
+    }
+
+    /// Close the selector pane, cancelling any live drag.
+    fn close_selector(&mut self) {
+        if !self.ctrl_held {
+            return;
+        }
+        self.ctrl_held = false;
+        self.selector_drag = None;
+        self.hotbar_drag = None;
+        self.selector_hover = ui::SelectorHover::default();
+        // Re-grab unless the BOOK map holds the cursor (the bookless
+        // map keeps controls live, so releasing CTRL over it returns
+        // to mouse-look).
+        if (!self.book_open() || !self.selector.map_book) && self.ctrl_grab_restore {
+            self.set_grab(true);
+        }
+    }
+
+    /// Poll the gamepad once per frame: run its edges, fire a long
+    /// press that has waited long enough, lapse a stale hotbar pick.
+    fn poll_pad(&mut self, event_loop: &ActiveEventLoop) {
+        let focused = self.window.as_ref().is_some_and(|w| w.has_focus());
+        for e in self.pad.poll(focused) {
+            self.pad_input(e.pad, e.down, event_loop);
+        }
+        // A held menu direction repeats (long lists, sliders).
+        if let Some((nav, p, at)) = self.pad_nav_held
+            && std::time::Instant::now() >= at
+        {
+            if self.pressed.contains(&keymap::Input::Pad(p))
+                && (self.menu.is_some() || self.mini.is_some())
+            {
+                self.pad_nav_held = Some((nav, p, at + PAD_NAV_REPEAT));
+                self.pad_menu_nav(nav, event_loop);
+            } else {
+                self.pad_nav_held = None;
+            }
+        }
+        if let Some((a, p, t0)) = self.pad_long
+            && t0.elapsed() >= keymap::LONG_PRESS
+        {
+            self.pad_long = None;
+            if self.pressed.contains(&keymap::Input::Pad(p)) && a == keymap::Action::Suicide {
+                self.pending_suicide = !self.cfg.controls.preferences.disable_suicide_key;
+            }
+        }
+        if self
+            .hotbar_pick
+            .is_some_and(|(_, t)| t.elapsed() >= HOTBAR_PICK_LAPSE)
+        {
+            self.hotbar_pick = None;
+        }
+    }
+
+    /// One pad edge through the pad map — the keyboard dispatch's
+    /// gates in the same order (modal, menu, screen, down), with the
+    /// pad's own twists: the selector is a TOGGLE (the thumb that would
+    /// hold it is needed on the right stick), East backs out of the
+    /// selector and the menu, View+trigger steps that hand's ring, and
+    /// feign death waits out a long press.
+    fn pad_input(&mut self, p: keymap::Pad, down: bool, event_loop: &ActiveEventLoop) {
+        use keymap::Action as A;
+        let input = keymap::Input::Pad(p);
+        if down {
+            self.pressed.insert(input);
+        } else {
+            self.pressed.remove(&input);
+            if self.pad_long.is_some_and(|l| l.1 == p) {
+                self.pad_long = None;
+            }
+        }
+        self.refresh_held_keys();
+        // The key section waiting on its Pad column takes the press.
+        if let Some(st) = self.menu.as_ref()
+            && st.capturing()
+        {
+            if down && st.capture.is_some_and(|c| c.1 == menu::PAD_SLOT) {
+                let layer = p != keymap::PAD_LAYER
+                    && self
+                        .pressed
+                        .contains(&keymap::Input::Pad(keymap::PAD_LAYER));
+                self.finish_pad_capture(keymap::PadBinding { pad: p, layer });
+            }
+            return;
+        }
+        let pm = &self.cfg.controls.padmap;
+        // Hold-to-show latches, non-consuming (as the keyboard's).
+        if pm.binds(A::Objective, p) {
+            self.objective_held = down;
+        }
+        if pm.binds(A::Roster, p) {
+            self.roster_held = down;
+        }
+        let layer = self
+            .pressed
+            .contains(&keymap::Input::Pad(keymap::PAD_LAYER));
+        let act = if down { pm.resolve(p, layer) } else { None };
+        if self.exit_confirm || self.screen == Screen::Launcher {
+            return;
+        }
+        // A menu up: the press navigates it first.
+        if !down && self.pad_nav_held.is_some_and(|h| h.1 == p) {
+            self.pad_nav_held = None;
+        }
+        if down
+            && (self.menu.is_some() || self.mini.is_some())
+            && let Some(nav) = Self::pad_nav_of(p)
+            && self.pad_menu_nav(nav, event_loop)
+        {
+            if !matches!(nav, menu::Nav::Press | menu::Nav::Back) {
+                self.pad_nav_held = Some((nav, p, std::time::Instant::now() + PAD_NAV_DELAY));
+            }
+            return;
+        }
+        if act == Some(A::Pause) {
+            self.toggle_menu();
+            // Opened from the pad: show the focus at once.
+            if let Some(m) = self.mini.as_mut() {
+                m.focus = Some(0);
+            } else if let Some(st) = self.menu.as_mut() {
+                st.focus = Some(menu::Focus::Tabs);
+            }
+            return;
+        }
+        if self.menu.is_some() {
+            return;
+        }
+        if self.screen != Screen::Level {
+            return;
+        }
+        if down && self.player_down() && act != Some(A::Respawn) {
+            return;
+        }
+        // The selector: a toggle on the pad; East closes it too.
+        if down && self.pane.is_some() {
+            if act == Some(A::SpellSelector) {
+                if self.ctrl_held {
+                    self.close_selector();
+                } else {
+                    self.open_selector();
+                }
+                return;
+            }
+            if self.ctrl_held && p == keymap::Pad::East {
+                self.close_selector();
+                return;
+            }
+        }
+        // The casts: a press under the layer steps that hand's ring
+        // (the pad's Shift+click); releases always reach the cast.
+        for (a, hand) in [(A::CastLeft, 0u8), (A::CastRight, 1u8)] {
+            if self.cfg.controls.padmap.binds(a, p) {
+                if down && layer {
+                    self.cycle_spell_ring(hand, false);
+                } else {
+                    self.cast_input(hand, down);
+                }
+                return;
+            }
+        }
+        if !down {
+            return;
+        }
+        match act {
+            Some(A::Map) => self.toggle_map_view(),
+            Some(A::HotbarPrev) => self.hotbar_step(false),
+            Some(A::HotbarNext) => self.hotbar_step(true),
+            Some(a) if a.pad_long_press() => {
+                self.pad_long = Some((a, p, std::time::Instant::now()));
+            }
+            Some(a) => self.mouse_press_action(a),
+            None => {}
+        }
+    }
+
+    /// The gamepad sticks' analog roles, one tick (player design
+    /// 2026-11-30). LEFT = movement: the deflection IS the speed and
+    /// strafe (`FlightInput::analog`) — the joystick the faithful step
+    /// throttle was shaped for; centred = stop, a slight push = a slow
+    /// cruise. RIGHT = aim: under the enhanced steering it moves the
+    /// chased heading at a rate (look where you push); under the
+    /// classic model it IS the virtual stick (offset = turn rate, and
+    /// it springs back to centre like retail's joystick).
+    fn pad_sticks(&mut self, input: &mut FlightInput, classic: bool, suspended: bool) {
+        /// Full right-stick deflection, enhanced steering: rad/s.
+        const PAD_YAW_RATE: f32 = 3.0;
+        const PAD_PITCH_RATE: f32 = 2.0;
+        let pp = &self.cfg.controls.pad;
+        let (mut ls, mut rs) = (self.pad.left, self.pad.right);
+        if pp.swap_sticks {
+            std::mem::swap(&mut ls, &mut rs);
+        }
+        // Both sticks onto the keys' square (`pad::square`): full
+        // throttle AND full strafe on a diagonal, full turn while
+        // pitching — the axis independence of keys and mouse.
+        let ls = pad::square(pad::deadzone(ls, pp.deadzone));
+        let rs = pad::aim_curve(pad::square(pad::deadzone(rs, pp.deadzone)));
+        self.pad_used = (ls.0, ls.1, rs.0, rs.1);
+        let k = &self.keys;
+        if k.forward || k.back || k.left || k.right {
+            self.pad_move_live = false;
+        } else if ls != (0.0, 0.0) {
+            self.pad_move_live = true;
+        }
+        if self.pad_move_live && !suspended {
+            input.thrust = ls.1;
+            input.strafe = ls.0;
+            input.analog = true;
+        }
+        // Up looks up unless inverted (the flight-stick polarity).
+        let up = if pp.invert_y { -rs.1 } else { rs.1 };
+        if classic {
+            if rs != (0.0, 0.0) {
+                self.pad_aim_live = true;
+            }
+            if self.pad_aim_live {
+                // The virtual stick's +y is nose DOWN.
+                self.stick.x = rs.0 * 127.0;
+                self.stick.y = -up * 127.0;
+                self.stick_idle_ticks = 0;
+                if rs == (0.0, 0.0) {
+                    self.pad_aim_live = false;
+                }
+            }
+        } else {
+            let s = pp.aim_sensitivity.clamp(0.1, 4.0);
+            input.yaw_delta += rs.0 * PAD_YAW_RATE * s * TICK_DT;
+            input.pitch_delta += up * PAD_PITCH_RATE * s * TICK_DT;
+        }
+    }
+
+    /// Move the hotbar pick to the previous/next key that holds a
+    /// spell (from no pick: the first / the last).
+    fn hotbar_step(&mut self, forward: bool) {
+        let n = self.quick_binds.len();
+        let start = self.hotbar_pick.map(|p| p.0);
+        for k in 1..=n {
+            let i = match (start, forward) {
+                (Some(s), true) => (s + k) % n,
+                (Some(s), false) => (s + n - k) % n,
+                (None, true) => k - 1,
+                (None, false) => n - k,
+            };
+            if self.quick_binds[i].is_some() {
+                self.hotbar_pick = Some((i, std::time::Instant::now()));
+                return;
+            }
+        }
+        self.hotbar_pick = None;
+    }
+
     /// The modifier set a press carries right now.
     fn key_mods(&self) -> keymap::Mods {
         keymap::Mods {
@@ -4217,18 +4535,23 @@ impl App {
     /// Re-derive the flight holds from the inputs currently down.
     fn refresh_held_keys(&mut self) {
         use keymap::Action as A;
-        let (km, p) = (&self.cfg.controls.keymap, &self.pressed);
+        let (km, pm, p) = (
+            &self.cfg.controls.keymap,
+            &self.cfg.controls.padmap,
+            &self.pressed,
+        );
+        let held = |a: A| km.held(a, p) || pm.held(a, p);
         self.keys = HeldKeys {
-            forward: km.held(A::ThrottleForward, p),
-            back: km.held(A::ThrottleBack, p),
-            left: km.held(A::StrafeLeft, p),
-            right: km.held(A::StrafeRight, p),
-            up: km.held(A::AltitudeUp, p),
-            down: km.held(A::AltitudeDown, p),
-            turn_left: km.held(A::TurnLeft, p),
-            turn_right: km.held(A::TurnRight, p),
-            pitch_up: km.held(A::PitchUp, p),
-            pitch_down: km.held(A::PitchDown, p),
+            forward: held(A::ThrottleForward),
+            back: held(A::ThrottleBack),
+            left: held(A::StrafeLeft),
+            right: held(A::StrafeRight),
+            up: held(A::AltitudeUp),
+            down: held(A::AltitudeDown),
+            turn_left: held(A::TurnLeft),
+            turn_right: held(A::TurnRight),
+            pitch_up: held(A::PitchUp),
+            pitch_down: held(A::PitchDown),
         };
     }
 
@@ -4240,6 +4563,14 @@ impl App {
         if down && (self.alt_held || self.shift_held) {
             self.cycle_spell_ring(hand, self.alt_held);
             return;
+        }
+        // A live hotbar pick: this press puts the picked spell in this
+        // hand, and casts it.
+        if down
+            && let Some((i, _)) = self.hotbar_pick.take()
+            && let Some(spell) = self.quick_binds[i]
+        {
+            self.equip_spell(spell, hand);
         }
         if hand == 0 {
             self.fire_held = down;
@@ -4261,6 +4592,12 @@ impl App {
                 st.capture = None;
                 st.capture_mod = None;
                 st.notice = None;
+            }
+            return;
+        }
+        if st.capture.is_some_and(|c| c.1 == menu::PAD_SLOT) {
+            if down {
+                st.notice = Some("Press a gamepad button (Esc cancels).".to_string());
             }
             return;
         }
@@ -4308,6 +4645,146 @@ impl App {
         });
         self.refresh_held_keys();
         self.persist_path("controls.keymap");
+    }
+
+    /// The options menu's advanced switch.
+    fn flip_advanced(&mut self) {
+        self.cfg.menu.advanced = !self.cfg.menu.advanced;
+        if let Some(st) = self.menu.as_mut() {
+            st.advanced = self.cfg.menu.advanced;
+            st.scroll_to(0);
+        }
+        self.persist_path("menu.advanced");
+    }
+
+    /// The key section's "reset all": every key and pad button back.
+    fn reset_all_keys(&mut self) {
+        self.cfg.controls.keymap = keymap::Keymap::default();
+        self.cfg.controls.padmap = keymap::Padmap::default();
+        if let Some(st) = self.menu.as_mut() {
+            st.notice = Some("Every key and pad button is back to its default.".to_string());
+        }
+        self.refresh_held_keys();
+        self.persist_path("controls.keymap");
+        self.persist_path("controls.padmap");
+    }
+
+    /// A pad press as a MENU navigation step, when a menu is up (fixed
+    /// by design, like Esc — not in the pad map): the D-pad or either
+    /// stick moves, South or a stick click presses, Menu or East backs
+    /// out one level — options rows → tabs → the pause mini-menu →
+    /// the game (player design 2026-12-01).
+    fn pad_nav_of(p: keymap::Pad) -> Option<menu::Nav> {
+        use keymap::Pad as P;
+        Some(match p {
+            P::Up | P::LsUp | P::RsUp => menu::Nav::Up,
+            P::Down | P::LsDown | P::RsDown => menu::Nav::Down,
+            P::Left | P::LsLeft | P::RsLeft => menu::Nav::Left,
+            P::Right | P::LsRight | P::RsRight => menu::Nav::Right,
+            P::South | P::L3 | P::R3 => menu::Nav::Press,
+            P::Menu | P::East => menu::Nav::Back,
+            _ => return None,
+        })
+    }
+
+    /// Run one navigation step on whichever menu is up. Returns false
+    /// when no menu took it (the press goes on to the game).
+    fn pad_menu_nav(&mut self, nav: menu::Nav, event_loop: &ActiveEventLoop) -> bool {
+        if self.menu.is_some() {
+            let size = self.view_size();
+            let out = match (ui_assets!(self), self.menu.as_mut()) {
+                (Some(assets), Some(st)) => {
+                    menu::navigate(assets, &mut self.cfg, &self.specs, st, size.0, size.1, nav)
+                }
+                _ => return true,
+            };
+            match out {
+                menu::NavOut::None => {}
+                menu::NavOut::Changed(i) => {
+                    let path = self.specs[i].cfg_path;
+                    self.apply_option(path);
+                    self.persist_option(&self.specs[i]);
+                }
+                menu::NavOut::Capture(a) => {
+                    if let Some(st) = self.menu.as_mut() {
+                        st.capture = Some((a, menu::PAD_SLOT));
+                        st.capture_mod = None;
+                        st.notice = None;
+                    }
+                }
+                menu::NavOut::Reset => self.reset_all_keys(),
+                menu::NavOut::Advanced => self.flip_advanced(),
+                menu::NavOut::Close => {
+                    if let Some(m) = self.mini.as_mut() {
+                        // Back to the mini-menu, still paused (Esc's law).
+                        m.focus.get_or_insert(0);
+                        self.menu = None;
+                    } else {
+                        self.toggle_menu();
+                    }
+                }
+            }
+            return true;
+        }
+        let Some(m) = self.mini.as_mut() else {
+            return false;
+        };
+        match nav {
+            menu::Nav::Up => m.focus_step(-1),
+            menu::Nav::Down => m.focus_step(1),
+            menu::Nav::Press => {
+                if m.focus.is_none() {
+                    m.focus_step(0);
+                    return true;
+                }
+                let hit = m.focused_hit();
+                let entering_slots = matches!(hit, minimenu::Hit::Save | minimenu::Hit::Load);
+                self.mini_activate(hit, event_loop);
+                if entering_slots && let Some(m) = self.mini.as_mut() {
+                    m.focus = Some(0);
+                }
+                if hit == minimenu::Hit::Options
+                    && let Some(st) = self.menu.as_mut()
+                {
+                    st.focus = Some(menu::Focus::Tabs);
+                }
+            }
+            menu::Nav::Back => {
+                if matches!(m.mode, minimenu::Mode::Slots { .. }) {
+                    m.reset_to_root();
+                } else {
+                    // The mini-menu's only way out: unpause.
+                    self.toggle_menu();
+                }
+            }
+            // Left/right mean nothing on a vertical list: the game
+            // keeps them (the live-input pause).
+            menu::Nav::Left | menu::Nav::Right => return false,
+        }
+        true
+    }
+
+    /// Commit a captured PAD binding to the waiting action's Pad slot.
+    fn finish_pad_capture(&mut self, b: keymap::PadBinding) {
+        let Some(st) = self.menu.as_mut() else {
+            return;
+        };
+        let Some((a, _)) = st.capture.take() else {
+            return;
+        };
+        st.capture_mod = None;
+        let moved = self.cfg.controls.padmap.assign(a, b);
+        st.notice = Some(match moved {
+            Some(o) => format!(
+                "{} moved to {}: {} lost it.",
+                b.label(),
+                a.label(),
+                o.label()
+            ),
+            None => format!("{}: {}.", a.label(), b.label()),
+        });
+        self.refresh_held_keys();
+        self.persist_path("controls.padmap");
     }
 
     /// The runtime option keys (session-only — never persisted; the
@@ -4796,8 +5273,19 @@ impl App {
             return false;
         }
         let hit = minimenu::hit_test(assets, mini, size.0, size.1, self.cursor);
+        if let Some(m) = &mut self.mini {
+            m.focus = None; // the pointer took over
+        }
+        self.mini_activate(hit, event_loop);
+        true
+    }
+
+    /// Carry out a mini-menu row — a click's or the gamepad focus's.
+    fn mini_activate(&mut self, hit: minimenu::Hit, event_loop: &ActiveEventLoop) {
         let tag = self.campaign.as_ref().map(|r| r.id.tag());
-        let mini = self.mini.as_mut().expect("checked above");
+        let Some(mini) = self.mini.as_mut() else {
+            return;
+        };
         match hit {
             minimenu::Hit::None => {}
             minimenu::Hit::Save | minimenu::Hit::Load => {
@@ -4861,7 +5349,6 @@ impl App {
                 }
             }
         }
-        true
     }
 
     /// Report a mini-menu result on the in-game toast line rather than
@@ -5472,10 +5959,8 @@ impl App {
         // `controls.preferences.disable_barrel_roll` drops the trigger
         // here; the edge state still tracks, so re-enabling mid-hold
         // does not fire a roll.
-        let barrel_roll = strafes.0
-            && strafes.1
-            && !self.prev_strafe.0
-            && !self.prev_strafe.1
+        let barrel_roll = ((strafes.0 && strafes.1 && !self.prev_strafe.0 && !self.prev_strafe.1)
+            || (std::mem::take(&mut self.pending_barrel_roll) && !suspended))
             && !self.cfg.controls.preferences.disable_barrel_roll;
         self.prev_strafe = strafes;
         // While a roll runs, the virtual stick recenters (retail's
@@ -5535,6 +6020,7 @@ impl App {
                 .clamp(i16::MIN as f32, i16::MAX as f32) as i16,
             ..Default::default()
         };
+        self.pad_sticks(&mut input, mc1, suspended);
         if mc1 {
             // The retail MC2 fly assistant (PlayerInput.cpp:2001-09):
             // mouse untouched and no action pending for 0x30
@@ -7866,6 +8352,7 @@ impl App {
         let raw_dt = (now - self.last_frame).as_secs_f32();
         let mut dt = raw_dt.min(0.25);
         self.last_frame = now;
+        self.poll_pad(event_loop);
         // A network game's standings (banishment, the last wizard).
         if self.net.is_some() {
             self.net_standings();
@@ -8770,6 +9257,7 @@ impl App {
                             open.then_some(self.cursor),
                             open,
                             self.hotbar_drag.map(|d| d.0),
+                            self.hotbar_pick.map(|p| p.0),
                             hud_team_colors(w.human_wizard_seat(local_hx()), &sess.level),
                         );
                         quads.extend(hq);
@@ -9450,6 +9938,68 @@ impl App {
                 let y = size.1 - (assets.font_line_height() + 4.0) * font_s;
                 quads.extend(assets.text_quads(&text, pad, y, [1.0, 1.0, 1.0, 1.0], font_s));
             }
+            // The input overlay (render · debug, player idea
+            // 2026-12-01): bottom-right, stacked upward from just
+            // above the fps line. Plain letters, digits and . , + -
+            // only (FONT1's other punctuation slots are game icons).
+            if self.cfg.render.debug.inputs && debug_lines && assets.has_font() {
+                let font_s = 2.0 * ui::HudFrame::new(size.0, size.1).s;
+                let pad = 4.0 * font_s;
+                let lh = (assets.font_line_height() + 4.0) * font_s;
+                let mut lines = vec![format!(
+                    "keys {}",
+                    self.raw_down.iter().cloned().collect::<Vec<_>>().join(" ")
+                )];
+                match &self.pad.name {
+                    None => lines.push("pad none".to_string()),
+                    Some(name) => {
+                        let f = |v: f32| format!("{v:+.2}");
+                        let (l, r, t) = (self.pad.left, self.pad.right, self.pad.triggers);
+                        let u = self.pad_used;
+                        lines.push(format!(
+                            "pad {}",
+                            self.pad
+                                .held()
+                                .iter()
+                                .map(|p| p.label().to_string())
+                                .collect::<Vec<_>>()
+                                .join(" ")
+                        ));
+                        lines.push(format!(
+                            "LS {} {}  RS {} {}  LT {:.2}  RT {:.2}",
+                            f(l.0),
+                            f(l.1),
+                            f(r.0),
+                            f(r.1),
+                            t.0,
+                            t.1
+                        ));
+                        lines.push(format!(
+                            "move {} {}  aim {} {}",
+                            f(u.0),
+                            f(u.1),
+                            f(u.2),
+                            f(u.3)
+                        ));
+                        lines.push(
+                            name.chars()
+                                .filter(|c| c.is_ascii_alphanumeric() || *c == ' ')
+                                .collect(),
+                        );
+                    }
+                }
+                for (k, text) in lines.iter().enumerate() {
+                    let w_px = assets.text_width(text) * font_s;
+                    let y = size.1 - (k as f32 + 2.0) * lh;
+                    quads.extend(assets.text_quads(
+                        text,
+                        size.0 - w_px - pad,
+                        y,
+                        [1.0, 1.0, 0.7, 1.0],
+                        font_s,
+                    ));
+                }
+            }
             // The entity-pool overlay (render · debug): the second
             // fixed bottom-left line, one above the coordinate
             // readout — the lines never re-stack when one is off.
@@ -9778,6 +10328,15 @@ impl ApplicationHandler for App {
             }
             WindowEvent::MouseInput { state, button, .. } => {
                 let down = state == ElementState::Pressed;
+                let label = match keymap::Mouse::of(button) {
+                    Some(m) => keymap::Binding::mouse(m).label(),
+                    None => format!("{button:?}"),
+                };
+                if down {
+                    self.raw_down.insert(label);
+                } else {
+                    self.raw_down.remove(&label);
+                }
                 // A release always leaves the held set (a mouse button
                 // can carry a hold binding too).
                 if !down && let Some(m) = keymap::Mouse::of(button) {
@@ -9853,7 +10412,15 @@ impl ApplicationHandler for App {
                     // Key section: a capture takes the next mouse button as
                     // its binding; a right-click on a slot clears it.
                     if self.menu.as_ref().is_some_and(|m| m.capturing()) {
-                        if down && let Some(m) = keymap::Mouse::of(button) {
+                        let pad_slot = self
+                            .menu
+                            .as_ref()
+                            .and_then(|m| m.capture)
+                            .is_some_and(|c| c.1 == menu::PAD_SLOT);
+                        if down && pad_slot {
+                            self.menu.as_mut().unwrap().notice =
+                                Some("Press a gamepad button (Esc cancels).".to_string());
+                        } else if down && let Some(m) = keymap::Mouse::of(button) {
                             self.finish_capture(keymap::Binding {
                                 input: keymap::Input::Mouse(m),
                                 mods: self.key_mods(),
@@ -9870,17 +10437,29 @@ impl ApplicationHandler for App {
                         if let menu::Hit::KeySlot(a, slot) =
                             menu::hit_test(assets, &self.specs, st, size.0, size.1, self.cursor)
                         {
-                            self.cfg.controls.keymap.clear(a, slot);
-                            self.menu.as_mut().unwrap().notice =
-                                Some(format!("{}: slot {} cleared.", a.label(), slot + 1));
-                            self.refresh_held_keys();
-                            self.persist_path("controls.keymap");
+                            if slot == menu::PAD_SLOT {
+                                self.cfg.controls.padmap.clear(a);
+                                self.menu.as_mut().unwrap().notice =
+                                    Some(format!("{}: pad button cleared.", a.label()));
+                                self.refresh_held_keys();
+                                self.persist_path("controls.padmap");
+                            } else {
+                                self.cfg.controls.keymap.clear(a, slot);
+                                self.menu.as_mut().unwrap().notice =
+                                    Some(format!("{}: slot {} cleared.", a.label(), slot + 1));
+                                self.refresh_held_keys();
+                                self.persist_path("controls.keymap");
+                            }
                         }
                         return;
                     }
                     if button == MouseButton::Left {
                         let size = self.view_size();
                         if down {
+                            // The pointer took over from the pad focus.
+                            if let Some(st) = self.menu.as_mut() {
+                                st.focus = None;
+                            }
                             if let Some(assets) = ui_assets!(self) {
                                 let st = self.menu.as_ref().unwrap();
                                 match menu::hit_test(
@@ -9927,20 +10506,8 @@ impl ApplicationHandler for App {
                                         st.capture_mod = None;
                                         st.notice = None;
                                     }
-                                    menu::Hit::Advanced => {
-                                        self.cfg.menu.advanced = !self.cfg.menu.advanced;
-                                        let st = self.menu.as_mut().unwrap();
-                                        st.advanced = self.cfg.menu.advanced;
-                                        st.scroll_to(0);
-                                        self.persist_path("menu.advanced");
-                                    }
-                                    menu::Hit::KeyReset => {
-                                        self.cfg.controls.keymap = keymap::Keymap::default();
-                                        self.menu.as_mut().unwrap().notice =
-                                            Some("Every key is back to its default.".to_string());
-                                        self.refresh_held_keys();
-                                        self.persist_path("controls.keymap");
-                                    }
+                                    menu::Hit::Advanced => self.flip_advanced(),
+                                    menu::Hit::KeyReset => self.reset_all_keys(),
                                     menu::Hit::None => {}
                                 }
                             }
@@ -10341,6 +10908,7 @@ impl ApplicationHandler for App {
                 self.pointer_drag_follow();
             }
             WindowEvent::Focused(false) => {
+                self.raw_down.clear();
                 let pending = self.boot_grab;
                 self.set_grab(false);
                 // A WM focus BOUNCE during window placement must not
@@ -10405,6 +10973,15 @@ impl ApplicationHandler for App {
                     Some(KeyCode::ShiftLeft | KeyCode::ShiftRight) => self.shift_held = down,
                     Some(KeyCode::ControlLeft | KeyCode::ControlRight) => self.ctrl_mod = down,
                     _ => {}
+                }
+                // Every key physically down, for the input overlay.
+                if let Some(c) = code {
+                    let label = keymap::any_key_label(c);
+                    if down {
+                        self.raw_down.insert(label);
+                    } else {
+                        self.raw_down.remove(&label);
+                    }
                 }
                 // A release always leaves the held set — even under a
                 // modal that swallows the rest of the event.
@@ -10804,33 +11381,10 @@ impl ApplicationHandler for App {
                         .binds(keymap::Action::SpellSelector, keymap::Input::Key(c))
                 }) && self.pane.is_some()
                 {
-                    if down && !self.ctrl_held {
-                        self.ctrl_held = true;
-                        self.ctrl_grab_restore = self.grabbed;
-                        if self
-                            .session
-                            .as_deref()
-                            .is_some_and(|s| s.level.ui.is_some())
-                        {
-                            self.set_grab(false);
-                            self.fire_held = false;
-                            self.fire_right_held = false;
-                            // Retail puts the cursor ON the pane.
-                            let c = self.selector_center();
-                            self.confine_selector_pointer(c);
-                        }
-                    } else if !down && self.ctrl_held {
-                        self.ctrl_held = false;
-                        self.selector_drag = None;
-                        self.hotbar_drag = None;
-                        self.selector_hover = ui::SelectorHover::default();
-                        // Re-grab unless the BOOK map holds the cursor
-                        // (the bookless map keeps controls live, so
-                        // releasing CTRL over it returns to mouse-look).
-                        if (!self.book_open() || !self.selector.map_book) && self.ctrl_grab_restore
-                        {
-                            self.set_grab(true);
-                        }
+                    if down {
+                        self.open_selector();
+                    } else {
+                        self.close_selector();
                     }
                     return;
                 }
@@ -10957,6 +11511,13 @@ impl ApplicationHandler for App {
                         self.pending_full_stop = true;
                         self.stick = VirtualStick::default();
                     }
+                    // Unbound on the keyboard by default (the pad's
+                    // L3 / D-pad), but bindable.
+                    Some(
+                        a @ (keymap::Action::BarrelRoll
+                        | keymap::Action::HotbarPrev
+                        | keymap::Action::HotbarNext),
+                    ) if !event.repeat => self.mouse_press_action(a),
                     _ => {}
                 }
             }
@@ -14112,6 +14673,15 @@ fn net_seat_models(
 /// A lobby game's given player names over the humans' table names
 /// (tags, map reveals, the roster).
 /// The pane's double-click window (promote a spell to the hotbar).
+/// How long a hotbar pick waits for its cast press before it lapses
+/// (a stray trigger pull long after browsing must not swap spells).
+/// A held pad direction in a menu: first repeat after the delay, then
+/// every repeat interval.
+const PAD_NAV_DELAY: std::time::Duration = std::time::Duration::from_millis(350);
+const PAD_NAV_REPEAT: std::time::Duration = std::time::Duration::from_millis(110);
+
+const HOTBAR_PICK_LAPSE: std::time::Duration = std::time::Duration::from_secs(2);
+
 const DOUBLE_CLICK: std::time::Duration = std::time::Duration::from_millis(400);
 
 /// The most lines the map screen's message log keeps: what its band

@@ -217,6 +217,13 @@ pub struct FlightInput {
     /// rides the recorded port-input lane, so a live-cheated take
     /// replays its own cheats.
     pub cheat: Option<mgc_formats::recover::Cheat>,
+    /// `thrust`/`strafe` come from a GAMEPAD STICK (deliberate
+    /// enhancement, player design 2026-11-30): they are deflections,
+    /// not key holds. The enhanced kernel reads the floats as it always
+    /// does (its thrust is already proportional); the classic movers
+    /// take them as the speed/strafe TARGET instead of step bits
+    /// ([`flight::analog_command`]).
+    pub analog: bool,
     /// MC2's barrel roll trigger — both strafe keys pressed the same
     /// tick from neutral (the app's edge detect mirrors retail's
     /// prev-frame strafe byte, PlayerInput.cpp:2080-97 → command bit
@@ -266,6 +273,14 @@ fn mc1_input(input: &FlightInput) -> flight::Mc1Input {
         speed_down: down && input.mc2_cmd_speed.is_none(),
         strafe_left: left,
         strafe_right: right,
+        // A stick's deflection is the target (the replay byte and the
+        // recovered cruise lane outrank it — live play never sets
+        // them together).
+        analog: (input.analog && input.mc1_move_byte.is_none() && input.mc2_cmd_speed.is_none())
+            .then(|| {
+                let q = |v: f32| (v.clamp(-1.0, 1.0) * 80.0).round() as i16;
+                (q(input.thrust), q(input.strafe))
+            }),
         // Set world-side, at the carpet's dispatch — only the death
         // fall clears it (`World::step_player_flight`).
         no_command: false,

@@ -560,6 +560,7 @@ impl PoseLane {
             speed_down: mb & 2 != 0,
             strafe_left: mb & 4 != 0,
             strafe_right: mb & 8 != 0,
+            analog: None,
             // The pair shadow never steps a death fall (the domain
             // is gated) — the command handler always runs here.
             no_command: false,
@@ -774,6 +775,7 @@ impl PoseLane {
             speed_down: false,
             strafe_left: mb & 4 != 0,
             strafe_right: mb & 8 != 0,
+            analog: None,
             // The pair shadow never steps a death fall (the domain
             // is gated) — the command handler always runs here.
             no_command: false,

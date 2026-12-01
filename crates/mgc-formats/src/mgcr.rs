@@ -3479,6 +3479,10 @@ pub struct PortInput {
     pub demolish: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub barrel_roll: bool,
+    /// `thrust`/`strafe` are a gamepad stick's deflection
+    /// (`FlightInput::analog`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub analog: bool,
     #[serde(default, skip_serializing_if = "is_zero_i16")]
     pub raw_dx: i16,
     /// The replay exact move byte (retail `dw_0` bits) — written by

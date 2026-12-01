@@ -164,6 +164,40 @@ fn no_mc2_ww_crank_before_veto() -> bool {
     *V.get_or_init(|| std::env::var_os("MGC_NO_MC2_WW_CRANK_BEFORE_VETO").is_some())
 }
 
+/// The gamepad stick's command integration (deliberate enhancement,
+/// player design 2026-11-30): the stick springs back to centre, which
+/// is what the faithful step throttle was shaped for — so the
+/// deflection IS the speed target (centred = stop; a slight push = a
+/// slow cruise, which the keys can't hold). The actual speed still
+/// chases the target at the retail 16/tick, and the strafe register
+/// steps toward its target at the key's 16/tick and, released, decays
+/// at the key's 4/tick.
+///
+/// During an Accelerate boost (target outside ±80) only a RESISTING
+/// deflection bites — the analog twin of retail's bounds test, which
+/// passes only the resisting key — so holding the stick forward (or
+/// letting go) rides the boost out.
+///
+/// Returns the target's step direction (the `speed_touched` latch).
+pub fn analog_command(st: &mut Mc1State, speed: i16, strafe: i16) -> i16 {
+    let before = st.tgt_speed;
+    let resisting = speed != 0 && speed.signum() == -before.signum();
+    if before.abs() <= 80 || resisting {
+        st.tgt_speed = speed.clamp(-80, 80);
+    }
+    let strafe = strafe.clamp(-80, 80);
+    if strafe != 0 {
+        st.strafe += (strafe - st.strafe).clamp(-16, 16);
+    } else if st.strafe != 0 {
+        let s = st.strafe.signum();
+        st.strafe -= 4 * s;
+        if st.strafe.signum() != s {
+            st.strafe = 0;
+        }
+    }
+    (st.tgt_speed - before).signum()
+}
+
 /// One tick of player commands for the faithful mover, mapped from
 /// [`crate::FlightInput`] by the sim boundary.
 #[derive(Debug, Clone, Copy, Default)]
@@ -178,6 +212,11 @@ pub struct Mc1Input {
     /// Left/Right strafe (command bits 4/8).
     pub strafe_left: bool,
     pub strafe_right: bool,
+    /// A GAMEPAD STICK's command (deliberate enhancement, player design
+    /// 2026-11-30): (speed target, strafe target), each ±80 — the
+    /// deflection, not a key hold. Replaces the four bits above; see
+    /// [`analog_command`].
+    pub analog: Option<(i16, i16)>,
     /// THE DEATH-FALL DISPATCH SKIPS THE COMMAND HANDLER. Retail's
     /// carpet runs `sub_46840` + `sub_455D0` only from states 0/1; the
     /// falling arm `sub_45FC0` (:55463) calls `sub_455D0` ALONE, so the
@@ -450,7 +489,9 @@ pub fn mc1_move_duel_with<'p>(
         // during a boost only the RESISTING press passes the bounds test
         // (the boosted target sits outside the ±80 band), and the latch is
         // what ends the burst at the token's next pass (:65146-50).
-        if !inp.no_command {
+        if !inp.no_command && let Some((sp, sf)) = inp.analog {
+            dir = analog_command(st, sp, sf);
+        } else if !inp.no_command {
             if inp.speed_up && st.tgt_speed < 80 {
                 dir = 1;
             }
@@ -927,7 +968,14 @@ pub fn mc2_move_with<'p>(
     // all freeze while the mover keeps running. Only `AddPlayer03_00`
     // (state 0) calls `sub_5F380`, at EF:59967, and the `life < 0`
     // flip to state 2 is that function's TAIL.
-    if propel.is_none() && !inp.no_command {
+    if propel.is_none()
+        && !inp.no_command
+        && let Some((sp, sf)) = inp.analog
+    {
+        if analog_command(st, sp, sf) != 0 {
+            moved.speed_touched = true; // word_0xe_14 = 1 (EF:60790)
+        }
+    } else if propel.is_none() && !inp.no_command {
         let mut dir: i16 = 0;
         if inp.speed_up && st.tgt_speed < 80 {
             dir = 1;
@@ -1643,6 +1691,32 @@ mod tests {
     /// Direction follows the bank's sign at the arm tick; a hard
     /// mouse grab (>16 raw counts in a tick) past phase 4 aborts
     /// straight to the finish, still firing the second lock break.
+    #[test]
+    fn the_analog_stick_is_the_target_and_rides_a_boost() {
+        let mut st = Mc1State::default();
+        assert_eq!(analog_command(&mut st, 40, 0), 1);
+        assert_eq!(st.tgt_speed, 40, "the deflection IS the target");
+        assert_eq!(analog_command(&mut st, 0, 0), -1);
+        assert_eq!(st.tgt_speed, 0, "centred = stop");
+        // Strafe steps at the key rate toward the deflection, then
+        // decays at the release rate.
+        analog_command(&mut st, 0, 50);
+        assert_eq!(st.strafe, 16);
+        for _ in 0..5 {
+            analog_command(&mut st, 0, 50);
+        }
+        assert_eq!(st.strafe, 50);
+        analog_command(&mut st, 0, 0);
+        assert_eq!(st.strafe, 46);
+        // A boost: forward or centred rides it; only resisting bites.
+        st.tgt_speed = 240;
+        assert_eq!(analog_command(&mut st, 80, 0), 0);
+        assert_eq!(analog_command(&mut st, 0, 0), 0);
+        assert_eq!(st.tgt_speed, 240);
+        assert_eq!(analog_command(&mut st, -20, 0), -1);
+        assert_eq!(st.tgt_speed, -20);
+    }
+
     #[test]
     fn barrel_roll_direction_and_mouse_abort() {
         let mut br = BarrelRoll::default();

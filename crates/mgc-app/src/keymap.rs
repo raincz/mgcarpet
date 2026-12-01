@@ -31,11 +31,14 @@ use winit::keyboard::KeyCode;
 /// Bindings per action.
 pub const SLOTS: usize = 2;
 
-/// A key or a mouse button.
+/// A key, a mouse button or a gamepad input.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Input {
     Key(KeyCode),
     Mouse(Mouse),
+    /// Pad inputs bind through [`Padmap`], never through [`Keymap`];
+    /// the variant exists so the held set (`App::pressed`) carries both.
+    Pad(Pad),
 }
 
 /// The mouse buttons a binding can name.
@@ -150,6 +153,7 @@ impl Binding {
                 s.push_str("Mouse:");
                 s.push_str(Mouse::ALL.iter().find(|e| e.0 == m).map_or("?", |e| e.1));
             }
+            Input::Pad(p) => s.push_str(p.name()),
         }
         s
     }
@@ -196,6 +200,7 @@ impl Binding {
             Input::Mouse(m) => {
                 s.push_str(Mouse::ALL.iter().find(|e| e.0 == m).map_or("?", |e| e.2))
             }
+            Input::Pad(p) => s.push_str(p.label()),
         }
         s
     }
@@ -283,6 +288,8 @@ actions! {
     StrafeRight = "strafe_right", "Strafe right", "Flight", Hold, Tolerant,
         [Binding::key(K::KeyD), Binding::key(K::ArrowRight)],
         "Slide to the right without turning. In Magic Carpet 2, pressing both strafe keys together does a barrel roll.";
+    BarrelRoll = "barrel_roll", "Barrel roll", "Flight", Press, Tolerant, [],
+        "Roll the carpet over sideways, the way the stick or the strafe leans (Magic Carpet 2). On the keyboard, pressing both strafe keys together does the same.";
     AltitudeUp = "altitude_up", "Rise", "Flight", Hold, Tolerant,
         [Binding::key(K::KeyE)],
         "Raise the altitude the carpet floats at (enhanced altitude control only).";
@@ -333,6 +340,10 @@ actions! {
         "Equip the spell on quick key 9 (Ctrl held: the right hand). With the spellbook open, it assigns the spell under the pointer to this key.";
     Quick10 = "quick_10", "Quick key 10", "Spells", Press, Tolerant, [Binding::key(K::Digit0)],
         "Equip the spell on quick key 10 (Ctrl held: the right hand). With the spellbook open, it assigns the spell under the pointer to this key.";
+    HotbarPrev = "hotbar_prev", "Hotbar: previous", "Spells", Press, Tolerant, [],
+        "Move the hotbar pick one key to the left. The next cast press puts the picked spell in that hand and casts it; the pick lapses after a moment. Unbound on the keyboard by default.";
+    HotbarNext = "hotbar_next", "Hotbar: next", "Spells", Press, Tolerant, [],
+        "Move the hotbar pick one key to the right. The next cast press puts the picked spell in that hand and casts it; the pick lapses after a moment. Unbound on the keyboard by default.";
     // --- View ----------------------------------------------------------
     Map = "map", "Map", "View", Press, Tolerant,
         [Binding::key(K::Enter), Binding::key(K::NumpadEnter)],
@@ -662,6 +673,14 @@ keys! {
 }
 
 /// Can `k` be bound at all? (Esc and the OS keys are not in the table.)
+/// Any key's display label — the table's, or winit's own name for a
+/// key the table does not list (the input overlay shows everything).
+pub fn any_key_label(k: KeyCode) -> String {
+    KEYS.iter()
+        .find(|e| e.0 == k)
+        .map_or_else(|| format!("{k:?}"), |e| e.2.to_string())
+}
+
 pub fn bindable(k: KeyCode) -> bool {
     KEYS.iter().any(|e| e.0 == k)
 }
@@ -676,6 +695,425 @@ fn key_from_name(n: &str) -> Option<KeyCode> {
 
 fn key_label(k: KeyCode) -> &'static str {
     KEYS.iter().find(|e| e.0 == k).map_or("?", |e| e.2)
+}
+
+// ===========================================================================
+// GAMEPAD (player design 2026-11-30): pad bindings live beside the key
+// map — the same actions, one pad binding each — in `controls.padmap`.
+// ===========================================================================
+
+/// A gamepad input, named by POSITION on the SDL standard layout (the
+/// face buttons are compass points, so a Nintendo pad's swapped
+/// letters stay where the thumb expects them). The stick half-axes are
+/// digital here (past a threshold); the analog flight roles read the
+/// sticks directly (`pad.rs`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Pad {
+    South,
+    East,
+    West,
+    North,
+    Lb,
+    Rb,
+    Lt,
+    Rt,
+    L3,
+    R3,
+    View,
+    Menu,
+    Up,
+    Down,
+    Left,
+    Right,
+    LsUp,
+    LsDown,
+    LsLeft,
+    LsRight,
+    RsUp,
+    RsDown,
+    RsLeft,
+    RsRight,
+}
+
+/// The pad's own "Shift": held, it turns the other buttons into
+/// chords (View+North demolish, View+trigger ring step). Fixed for now.
+pub const PAD_LAYER: Pad = Pad::View;
+
+/// Which button lettering the connected pad wears — labels only, the
+/// bindings are positional.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PadFamily {
+    /// Xbox lettering, also the fallback for unknown pads.
+    #[default]
+    Xbox,
+    PlayStation,
+    Nintendo,
+}
+
+impl PadFamily {
+    /// From the USB vendor id.
+    pub fn of_vendor(vendor: Option<u16>) -> Self {
+        match vendor {
+            Some(0x054C) => PadFamily::PlayStation,
+            Some(0x057E) => PadFamily::Nintendo,
+            _ => PadFamily::Xbox,
+        }
+    }
+}
+
+/// The family whose lettering the labels use: the last pad that
+/// connected (display only — set by `pad.rs`).
+static PAD_FAMILY: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+pub fn set_pad_family(f: PadFamily) {
+    PAD_FAMILY.store(f as u8, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn pad_family() -> PadFamily {
+    match PAD_FAMILY.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => PadFamily::PlayStation,
+        2 => PadFamily::Nintendo,
+        _ => PadFamily::Xbox,
+    }
+}
+
+impl Pad {
+    pub const ALL: [Pad; 24] = [
+        Pad::South,
+        Pad::East,
+        Pad::West,
+        Pad::North,
+        Pad::Lb,
+        Pad::Rb,
+        Pad::Lt,
+        Pad::Rt,
+        Pad::L3,
+        Pad::R3,
+        Pad::View,
+        Pad::Menu,
+        Pad::Up,
+        Pad::Down,
+        Pad::Left,
+        Pad::Right,
+        Pad::LsUp,
+        Pad::LsDown,
+        Pad::LsLeft,
+        Pad::LsRight,
+        Pad::RsUp,
+        Pad::RsDown,
+        Pad::RsLeft,
+        Pad::RsRight,
+    ];
+
+    /// The config spelling.
+    pub fn name(self) -> &'static str {
+        match self {
+            Pad::South => "South",
+            Pad::East => "East",
+            Pad::West => "West",
+            Pad::North => "North",
+            Pad::Lb => "LB",
+            Pad::Rb => "RB",
+            Pad::Lt => "LT",
+            Pad::Rt => "RT",
+            Pad::L3 => "L3",
+            Pad::R3 => "R3",
+            Pad::View => "View",
+            Pad::Menu => "Menu",
+            Pad::Up => "DpadUp",
+            Pad::Down => "DpadDown",
+            Pad::Left => "DpadLeft",
+            Pad::Right => "DpadRight",
+            Pad::LsUp => "LsUp",
+            Pad::LsDown => "LsDown",
+            Pad::LsLeft => "LsLeft",
+            Pad::LsRight => "LsRight",
+            Pad::RsUp => "RsUp",
+            Pad::RsDown => "RsDown",
+            Pad::RsLeft => "RsLeft",
+            Pad::RsRight => "RsRight",
+        }
+    }
+
+    pub fn from_name(n: &str) -> Option<Pad> {
+        Pad::ALL.into_iter().find(|p| p.name() == n)
+    }
+
+    /// The label in the connected pad's lettering.
+    pub fn label(self) -> &'static str {
+        self.label_in(pad_family())
+    }
+
+    pub fn label_in(self, f: PadFamily) -> &'static str {
+        use PadFamily as F;
+        match (self, f) {
+            (Pad::South, F::Xbox) => "A",
+            (Pad::East, F::Xbox) => "B",
+            (Pad::West, F::Xbox) => "X",
+            (Pad::North, F::Xbox) => "Y",
+            (Pad::South, F::PlayStation) => "Cross",
+            (Pad::East, F::PlayStation) => "Circle",
+            (Pad::West, F::PlayStation) => "Square",
+            (Pad::North, F::PlayStation) => "Triangle",
+            (Pad::South, F::Nintendo) => "B",
+            (Pad::East, F::Nintendo) => "A",
+            (Pad::West, F::Nintendo) => "Y",
+            (Pad::North, F::Nintendo) => "X",
+            (Pad::Lb, F::PlayStation) => "L1",
+            (Pad::Rb, F::PlayStation) => "R1",
+            (Pad::Lt, F::PlayStation) => "L2",
+            (Pad::Rt, F::PlayStation) => "R2",
+            (Pad::Lb, F::Nintendo) => "L",
+            (Pad::Rb, F::Nintendo) => "R",
+            (Pad::Lt, F::Nintendo) => "ZL",
+            (Pad::Rt, F::Nintendo) => "ZR",
+            (Pad::Lb, _) => "LB",
+            (Pad::Rb, _) => "RB",
+            (Pad::Lt, _) => "LT",
+            (Pad::Rt, _) => "RT",
+            (Pad::L3, F::PlayStation) => "L3",
+            (Pad::R3, F::PlayStation) => "R3",
+            (Pad::L3, _) => "LS",
+            (Pad::R3, _) => "RS",
+            (Pad::View, F::PlayStation) => "Share",
+            (Pad::Menu, F::PlayStation) => "Options",
+            (Pad::View, F::Nintendo) => "-",
+            (Pad::Menu, F::Nintendo) => "+",
+            (Pad::View, _) => "View",
+            (Pad::Menu, _) => "Menu",
+            (Pad::Up, _) => "D-Up",
+            (Pad::Down, _) => "D-Down",
+            (Pad::Left, _) => "D-Left",
+            (Pad::Right, _) => "D-Right",
+            (Pad::LsUp, _) => "LS Up",
+            (Pad::LsDown, _) => "LS Down",
+            (Pad::LsLeft, _) => "LS Left",
+            (Pad::LsRight, _) => "LS Right",
+            (Pad::RsUp, _) => "RS Up",
+            (Pad::RsDown, _) => "RS Down",
+            (Pad::RsLeft, _) => "RS Left",
+            (Pad::RsRight, _) => "RS Right",
+        }
+    }
+}
+
+/// One pad binding: a pad input, optionally under the layer button.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct PadBinding {
+    pub pad: Pad,
+    pub layer: bool,
+}
+
+impl PadBinding {
+    pub const fn bare(pad: Pad) -> Self {
+        PadBinding { pad, layer: false }
+    }
+    pub const fn layer(pad: Pad) -> Self {
+        PadBinding { pad, layer: true }
+    }
+
+    /// `[View+]<Pad name>`.
+    pub fn to_config(self) -> String {
+        if self.layer {
+            format!("{}+{}", PAD_LAYER.name(), self.pad.name())
+        } else {
+            self.pad.name().to_string()
+        }
+    }
+
+    pub fn from_config(text: &str) -> Option<Self> {
+        let t = text.trim();
+        let (layer, rest) = match t.split_once('+') {
+            Some((l, r)) if l == PAD_LAYER.name() => (true, r),
+            Some(_) => return None,
+            None => (false, t),
+        };
+        let pad = Pad::from_name(rest)?;
+        // The layer button chorded with itself is just the button.
+        Some(PadBinding {
+            pad,
+            layer: layer && pad != PAD_LAYER,
+        })
+    }
+
+    pub fn label(self) -> String {
+        if self.layer {
+            format!("{}+{}", PAD_LAYER.label(), self.pad.label())
+        } else {
+            self.pad.label().to_string()
+        }
+    }
+}
+
+impl Action {
+    /// The pad layout the game ships (player design 2026-11-30, v1 —
+    /// to be tuned by playtests). Both thumbs live on the sticks and
+    /// the index fingers on the shoulders, so the continuous actions
+    /// (fly, aim, cast, rise/sink) take exactly those; the occasional
+    /// ones lift a thumb; the View chords use right-side buttons only
+    /// (View and the D-pad share the left thumb). Movement and aim
+    /// are the sticks' analog roles, not bindings.
+    pub fn pad_default(self) -> Option<PadBinding> {
+        use Action as A;
+        use PadBinding as B;
+        Some(match self {
+            // Rise/sink on the stick clicks (player, 2026-12-01: hold
+            // the click while still steering), which frees the bumpers
+            // for the hotbar pick — a spell change without lifting a
+            // thumb off a stick.
+            A::AltitudeUp => B::bare(Pad::R3),
+            A::AltitudeDown => B::bare(Pad::L3),
+            A::BarrelRoll => B::bare(Pad::Left),
+            A::FullStop => B::bare(Pad::East),
+            A::Respawn => B::bare(Pad::South),
+            A::CastLeft => B::bare(Pad::Lt),
+            A::CastRight => B::bare(Pad::Rt),
+            A::SpellSelector => B::bare(Pad::West),
+            A::HotbarPrev => B::bare(Pad::Lb),
+            A::HotbarNext => B::bare(Pad::Rb),
+            A::Map => B::bare(Pad::North),
+            A::ZoomIn => B::bare(Pad::Up),
+            A::ZoomOut => B::bare(Pad::Down),
+            A::Objective | A::Roster => B::bare(Pad::View),
+            A::Pause => B::bare(Pad::Menu),
+            A::Demolish => B::layer(Pad::North),
+            A::Suicide => B::layer(Pad::East),
+            _ => return None,
+        })
+    }
+
+    /// A pad press that must be HELD for [`LONG_PRESS`] before it
+    /// fires — the deliberate, unrecoverable ones.
+    pub fn pad_long_press(self) -> bool {
+        matches!(self, Action::Suicide)
+    }
+}
+
+/// How long a [`Action::pad_long_press`] binding must be held.
+pub const LONG_PRESS: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// The pad map: one optional binding per action (`controls.padmap`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Padmap {
+    binds: BTreeMap<Action, Option<PadBinding>>,
+}
+
+impl Default for Padmap {
+    fn default() -> Self {
+        Padmap {
+            binds: ACTIONS
+                .iter()
+                .filter(|a| !a.fixed())
+                .map(|&a| (a, a.pad_default()))
+                .collect(),
+        }
+    }
+}
+
+impl Padmap {
+    pub fn get(&self, a: Action) -> Option<PadBinding> {
+        if a.fixed() {
+            return None;
+        }
+        self.binds.get(&a).copied().flatten()
+    }
+
+    /// The action a pad press answers: the exact binding (layer state
+    /// included) first, else a tolerant action's bare binding — so
+    /// View+South still respawns, and View+trigger reaches the cast
+    /// (which turns it into a ring step). The layer button's own press
+    /// is never "under the layer".
+    pub fn resolve(&self, pad: Pad, layer: bool) -> Option<Action> {
+        let layer = layer && pad != PAD_LAYER;
+        let want = PadBinding { pad, layer };
+        let mut tolerant = None;
+        for (&a, b) in &self.binds {
+            let Some(b) = b else { continue };
+            if *b == want {
+                return Some(a);
+            }
+            if tolerant.is_none() && b.pad == pad && !b.layer && a.rule() == ModRule::Tolerant {
+                tolerant = Some(a);
+            }
+        }
+        tolerant
+    }
+
+    /// Whether `a`'s binding is down. A layered binding needs the layer
+    /// button down too.
+    pub fn held(&self, a: Action, pressed: &std::collections::HashSet<Input>) -> bool {
+        self.get(a).is_some_and(|b| {
+            pressed.contains(&Input::Pad(b.pad))
+                && (!b.layer || pressed.contains(&Input::Pad(PAD_LAYER)))
+        })
+    }
+
+    /// Whether `a` is bound to `pad` (any layer state) — releases.
+    pub fn binds(&self, a: Action, pad: Pad) -> bool {
+        self.get(a).is_some_and(|b| b.pad == pad)
+    }
+
+    /// Bind `b` to `a`, taking it off whichever action held it (that
+    /// action is returned, for the notice).
+    pub fn assign(&mut self, a: Action, b: PadBinding) -> Option<Action> {
+        if a.fixed() {
+            return None;
+        }
+        let mut moved = None;
+        for (&other, slot) in self.binds.iter_mut() {
+            if other != a && *slot == Some(b) {
+                *slot = None;
+                moved = Some(other);
+            }
+        }
+        self.binds.insert(a, Some(b));
+        moved
+    }
+
+    pub fn clear(&mut self, a: Action) {
+        if !a.fixed() {
+            self.binds.insert(a, None);
+        }
+    }
+}
+
+impl Serialize for Padmap {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        let m: BTreeMap<&str, Vec<String>> = ACTIONS
+            .iter()
+            .filter(|a| !a.fixed())
+            .map(|&a| (a.id(), self.get(a).iter().map(|b| b.to_config()).collect()))
+            .collect();
+        m.serialize(s)
+    }
+}
+
+impl<'de> Deserialize<'de> for Padmap {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let m: BTreeMap<String, Vec<String>> = BTreeMap::deserialize(d)?;
+        let mut pm = Padmap::default();
+        for (id, texts) in m {
+            let Some(a) = Action::from_id(&id) else {
+                eprintln!("note: config: controls.padmap: unknown action {id:?} ignored");
+                continue;
+            };
+            if a.fixed() {
+                continue;
+            }
+            let b = match texts.first() {
+                None => None,
+                Some(t) => match PadBinding::from_config(t) {
+                    Some(b) => Some(b),
+                    None => {
+                        eprintln!("note: config: controls.padmap.{id}: unreadable pad input {t:?}");
+                        continue;
+                    }
+                },
+            };
+            pm.binds.insert(a, b);
+        }
+        Ok(pm)
+    }
 }
 
 /// Is `k` a modifier key (bindable alone, but also a chord part)?
@@ -882,5 +1320,70 @@ mod tests {
         }
         let ids: HashSet<_> = ACTIONS.iter().map(|a| a.id()).collect();
         assert_eq!(ids.len(), ACTIONS.len());
+    }
+
+    #[test]
+    fn the_pad_defaults_resolve_with_the_layer() {
+        let pm = Padmap::default();
+        assert_eq!(pm.resolve(Pad::North, false), Some(Action::Map));
+        assert_eq!(pm.resolve(Pad::North, true), Some(Action::Demolish));
+        assert_eq!(pm.resolve(Pad::East, false), Some(Action::FullStop));
+        assert_eq!(pm.resolve(Pad::East, true), Some(Action::Suicide));
+        // Tolerant bare bindings answer under the layer: View+South
+        // still respawns, View+trigger reaches the cast.
+        assert_eq!(pm.resolve(Pad::South, true), Some(Action::Respawn));
+        assert_eq!(pm.resolve(Pad::Rt, true), Some(Action::CastRight));
+        // The layer button itself is never "under the layer".
+        assert!(matches!(
+            pm.resolve(Pad::View, true),
+            Some(Action::Objective | Action::Roster)
+        ));
+        // Movement is the stick's analog role, not a binding.
+        assert_eq!(pm.get(Action::ThrottleForward), None);
+        assert!(Action::Suicide.pad_long_press());
+    }
+
+    #[test]
+    fn a_layered_pad_hold_needs_the_layer() {
+        let mut pm = Padmap::default();
+        pm.assign(Action::AltitudeUp, PadBinding::layer(Pad::Rb));
+        let mut p = HashSet::new();
+        p.insert(Input::Pad(Pad::Rb));
+        assert!(!pm.held(Action::AltitudeUp, &p));
+        p.insert(Input::Pad(PAD_LAYER));
+        assert!(pm.held(Action::AltitudeUp, &p));
+    }
+
+    #[test]
+    fn the_pad_map_round_trips_and_moves_a_taken_button() {
+        let mut pm = Padmap::default();
+        assert_eq!(
+            pm.assign(Action::Pause, PadBinding::bare(Pad::North)),
+            Some(Action::Map),
+            "North moves off the map"
+        );
+        pm.clear(Action::ZoomIn);
+        let text = serde_json::to_string(&pm).unwrap();
+        let back: Padmap = serde_json::from_str(&text).unwrap();
+        assert_eq!(back, pm);
+        assert_eq!(back.get(Action::Map), None);
+        assert_eq!(back.get(Action::ZoomIn), None);
+        // A file without an action falls back to its default.
+        let partial: Padmap = serde_json::from_str(r#"{"pause":["View+R3"]}"#).unwrap();
+        assert_eq!(partial.get(Action::Pause), Some(PadBinding::layer(Pad::R3)));
+        assert_eq!(partial.get(Action::Map), Action::Map.pad_default());
+        for p in Pad::ALL {
+            assert_eq!(Pad::from_name(p.name()), Some(p));
+        }
+    }
+
+    #[test]
+    fn pad_labels_follow_the_family() {
+        assert_eq!(Pad::South.label_in(PadFamily::Xbox), "A");
+        assert_eq!(Pad::South.label_in(PadFamily::Nintendo), "B");
+        assert_eq!(Pad::East.label_in(PadFamily::Nintendo), "A");
+        assert_eq!(Pad::Lt.label_in(PadFamily::PlayStation), "L2");
+        assert_eq!(PadFamily::of_vendor(Some(0x054C)), PadFamily::PlayStation);
+        assert_eq!(PadFamily::of_vendor(None), PadFamily::Xbox);
     }
 }

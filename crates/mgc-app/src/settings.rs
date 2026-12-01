@@ -1430,6 +1430,22 @@ pub fn registry() -> Vec<Spec> {
                 descs: ["No display", "Show how full the world is"],
             },
         },
+        Spec {
+            domain: Render,
+            group: "render · debug",
+            label: "inputs",
+            class: Debug,
+            key: None,
+            cli: None,
+            cfg_path: "render.debug.inputs",
+            read: toggle!(c => render.debug.inputs),
+            desc: "Display every key, mouse button and gamepad input being held in the \
+                   bottom-right corner, with the gamepad's raw stick and trigger readings.",
+            ctl: Ctl::Toggle {
+                set: |c, v| c.render.debug.inputs = v,
+                descs: ["No display", "Show the inputs and the gamepad's readings"],
+            },
+        },
         // ---- controls · preset ------------------------------------------
         Spec {
             domain: Controls,
