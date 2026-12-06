@@ -57,11 +57,16 @@ pub struct WorldPatches {
     /// is read asleep or awake. The DAMAGE intake stays awake-gated
     /// (the `mc1_fix_dragon_tail` precedent).
     pub mc2_worm_possess_map_wide: bool,
-    /// A possessed dwelling keeps its footprint extents under the
-    /// owner-flag sprite. Retail's sprite stamp (:30808) clobbers
-    /// +78..+84 with the tiny flag extent, collapsing villager-emit /
-    /// defender spawns onto the roof — a walled-in corpse-flame loop
-    /// that destroys the possessed house from the inside.
+    /// A possessed dwelling's villager-emit / defender pop-out spawn at
+    /// its footprint edge. Retail's owner-flag sprite stamp (:30808)
+    /// clobbers +78..+84 with the tiny flag extent and the spawns read
+    /// x + f80, collapsing them onto the roof — a walled-in
+    /// corpse-flame loop that destroys the possessed house from the
+    /// inside. The stamp itself stands (the flag box is the claimed
+    /// house's hit volume); only the spawn offset is patched
+    /// (`Gen::dwelling_spawn_dx`). ⚠ Restoring the extents instead
+    /// (this patch's first form) left a 16384-high z column: every
+    /// projectile released over the house hit it, at any altitude.
     pub possessed_footprint: bool,
     /// MC2 downgrade's 10% capacity haircut computed in i64. Retail's
     /// i32 `10 * x / 100` overflows at the level-7 rung (10 × 300M)

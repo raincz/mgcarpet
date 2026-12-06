@@ -12610,22 +12610,24 @@ impl Gen {
                 } else if (src as usize) < self.ent.len() && self.ent[src as usize].class64 != 0 {
                     self.snd(4, src as usize);
                 }
-                // The owner-flag sprite — PRESERVING the building's
-                // footprint extents (+78/80/82/84) under the
-                // `possessed_footprint` patch. Retail's
-                // sub_36FA0_37360(_,177) (:30808) overwrites +80 with the
-                // tiny flag sprite's extent — and the villager-emit /
-                // defender pop-out spawn at (x + f80). With the footprint
-                // extent clobbered, that spawn point collapses from just
-                // OUTSIDE the footprint to ON the roof, where the creature
-                // is walled-in, dies, and its corpse-flame (400) destroys
-                // the very house you just possessed (a self-sustaining
-                // collapse). The retail arm lets the clobber stand —
-                // see docs/DEVIATIONS.md.
-                let (f78, f80, f82, f84) = {
-                    let e = &self.ent[i];
-                    (e.f78, e.f80, e.f82, e.f84)
-                };
+                // The owner-flag sprite. Retail's
+                // sub_36FA0_37360(_,177) (:30808) overwrites the whole
+                // extent quad (+78/80/82/84) with the tiny flag box, and
+                // that box IS the claimed house's hit volume: an owned
+                // dwelling is struck at its flag only. The stamp always
+                // stands. The `possessed_footprint` patch repairs the
+                // stamp's one casualty instead — the villager-emit /
+                // defender pop-out spawn (x + f80), see
+                // [`Self::dwelling_spawn_dx`].
+                //
+                // ⚠ Do NOT restore the footprint extents here (the
+                // patch's first form, 2026-08-08 .. 2026-12-06): the
+                // footprint quad is a 16384-high column centred 8192
+                // below the house, so every projectile released over a
+                // possessed house's footprint — at ANY altitude — hit it
+                // on launch and snapped onto the flag (player-reported
+                // 2026-12-06: "any fireball hits the flag regardless of
+                // aiming, altitude irrelevant").
                 // ⭐ THE COLOUR RIDES `+86` ALONE — THE EXTENTS ARE
                 // ALWAYS ROW 177's. Retail is TWO statements, not one
                 // (:30808-09), and the shipped CARPET.EXE settles the
@@ -12658,13 +12660,6 @@ impl Gen {
                 } else {
                     self.set_sprite(i, 177);
                     self.ent[i].type86 = self.ent[i].type86.wrapping_add(team);
-                }
-                if patches.possessed_footprint {
-                    let e = &mut self.ent[i];
-                    e.f78 = f78;
-                    e.f80 = f80;
-                    e.f82 = f82;
-                    e.f84 = f84;
                 }
             }
         }
@@ -12706,11 +12701,11 @@ impl Gen {
             }
             if self.ent[i].f26 > 2 {
                 self.ent[i].f26 -= 1;
-                let (x, y, z, f80) = {
+                let (x, y, z) = {
                     let e = &self.ent[i];
-                    (e.x, e.y, e.z, e.f80)
+                    (e.x, e.y, e.z)
                 };
-                let sx = x.wrapping_add(f80);
+                let sx = x.wrapping_add(self.dwelling_spawn_dx(i, patches));
                 // The spawn axis is the HOUSE's whole position
                 // (:30791-92 copies pos, then only x += f80) — z is
                 // the house's own, NOT a ground probe. The newborn's
@@ -12767,14 +12762,35 @@ impl Gen {
                 if d > (cap - cap / 16 - 2) as u32 {
                     // :30825-27 — the periodic emit fills the scratch
                     // with the house axis, x += f80.
+                    let dx = self.dwelling_spawn_dx(i, patches);
                     let (x, y, z) = {
                         let e = &self.ent[i];
-                        (e.x.wrapping_add(e.f80), e.y, e.z)
+                        (e.x.wrapping_add(dx), e.y, e.z)
                     };
                     self.building_emit_at(i, x, y, z);
                 }
             }
         }
+    }
+
+    /// The x offset a live dwelling's defender pop-out (:30791-92) and
+    /// periodic emit (:30825-27) spawn at: retail reads `+80`, the
+    /// house's x half-extent. A CLAIMED house's `+80` is the owner-flag
+    /// sprite's 184 (the :30808 stamp), which drops both spawns onto
+    /// the roof — walled in, the creature dies and its 400 corpse-flame
+    /// burns down the house you just possessed. Under the
+    /// `possessed_footprint` patch a claimed house spawns at the
+    /// footprint half-extent instead, recomputed from its build row
+    /// exactly as `building_fixup` (sub_37150_37510, :43798) set it,
+    /// while its hit box stays retail's flag. An unclaimed house's
+    /// `+80` already IS that value.
+    pub(crate) fn dwelling_spawn_dx(&self, i: usize, patches: crate::patches::WorldPatches) -> u16 {
+        let e = &self.ent[i];
+        if !patches.possessed_footprint || e.f144 == 0 || self.assets.build_tab.is_empty() {
+            return e.f80;
+        }
+        let def = self.assets.build_tab[e.f71 as usize % self.assets.build_tab.len()];
+        ((def.w as u16) << 8).wrapping_add(1280) >> 1
     }
 
     /// sub_28D10 (:30715): one villager from the emit mix — LCG%12:

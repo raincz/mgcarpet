@@ -2102,7 +2102,7 @@ pub fn registry() -> Vec<Spec> {
                 faithful: false,
             },
             desc: "In retail Magic Carpet, possessed villages burn down because their people spawn \
-                   stuck on the roofs. Patched, houses keep their true footprint.",
+                   stuck on the roofs. Patched, they step out beside the house instead.",
             ctl: Ctl::Toggle {
                 set: |c, v| {
                     c.gameplay.patches.possessed_footprint = crate::config::PatchArm::from_on(v)

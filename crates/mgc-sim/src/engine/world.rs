@@ -30330,61 +30330,74 @@ mod tests {
         assert!(n >= 1, "test premise: at least one segment walked");
     }
 
-    /// Possessing a dwelling must NOT shrink its footprint extent. The
-    /// re-owner stamps the owner-flag sprite (177); the plain sprite-set
-    /// overwrites +80/+82 with the flag's tiny extent, which drags the
-    /// villager-emit / defender pop-out spawn (x + f80) from OUTSIDE the
-    /// footprint onto the roof — where the creature walls in, dies, and
-    /// its 400 corpse-flame collapses the house you just possessed. The
-    /// port preserves the footprint (deliberate deviation, DEVIATIONS.md).
+    /// Possessing a dwelling stamps retail's owner-flag box in BOTH
+    /// arms — the claimed house is hit at its flag only — and the
+    /// `possessed_footprint` patch moves just the defender pop-out /
+    /// villager emit spawn back out to the footprint edge. Retail
+    /// spawns at x + f80 = the flag's 184, on the roof, where the
+    /// creature walls in, dies, and its 400 corpse-flame collapses the
+    /// house you just possessed (DEVIATIONS.md).
+    ///
+    /// The patch's first form restored the whole footprint quad
+    /// instead, and with it a 16384-high z column: every projectile
+    /// released over a possessed house, at any altitude, hit it on
+    /// launch (player-reported 2026-12-06). The extent asserts below
+    /// pin that shut.
     #[test]
-    fn possession_preserves_the_dwelling_footprint() {
+    fn possession_stamps_the_flag_box_and_spawns_off_the_footprint() {
         let mut w = flat_world();
-        let h = w.g.spawn_creator(45, 0x8000, 0x8000, 0).expect("house");
-        w.g.ent[h].tick70 = 52; // live village building
-        w.g.ent[h].act_life = 2000;
-        w.g.ent[h].f144 = 0; // unclaimed
-        // A real dwelling's footprint half-extent (building_fixup value).
-        w.g.ent[h].f80 = 0x700;
-        w.g.ent[h].f82 = 0x700;
+        let bt = 1u8;
+        let def = w.g.assets.build_tab[bt as usize % w.g.assets.build_tab.len()];
+        let footprint = ((def.w as u16) << 8).wrapping_add(1280) >> 1;
+        let mut flag_box = None;
+        let mut houses = Vec::new();
+        for (patches, at) in [
+            (crate::patches::WorldPatches::LEGACY, 0x8000u16),
+            (crate::patches::WorldPatches::RETAIL, 0x9000u16),
+        ] {
+            let h = w.g.spawn_creator(45, at, at, 0).expect("house");
+            w.g.ent[h].tick70 = 52; // live village building
+            w.g.ent[h].act_life = 2000;
+            w.g.ent[h].f144 = 0; // unclaimed
+            w.g.ent[h].f71 = bt;
+            // building_fixup's footprint quad: the z column included.
+            w.g.ent[h].f78 = 0xE000;
+            w.g.ent[h].f80 = footprint;
+            w.g.ent[h].f82 = footprint;
+            w.g.ent[h].f84 = 0x4000;
+            assert_eq!(
+                w.g.dwelling_spawn_dx(h, patches),
+                footprint,
+                "unclaimed: f80 already is the footprint"
+            );
 
-        // A possession claim (ch1), then the live-building tick runs the
-        // genuine re-owner path — under the `possessed_footprint` patch.
-        w.g.ent[h].mail[1] = (0, crate::mc1::mobs::PLAYER_TARGET);
-        w.g.tick_building_live(h, crate::patches::WorldPatches::LEGACY);
-
+            // A possession claim (ch1), then the live-building tick
+            // runs the genuine re-owner path.
+            w.g.ent[h].mail[1] = (0, crate::mc1::mobs::PLAYER_TARGET);
+            w.g.tick_building_live(h, patches);
+            let e = &w.g.ent[h];
+            assert_eq!(e.f144, crate::mc1::mobs::PLAYER_TARGET, "the claim took");
+            let quad = (e.f78, e.f80, e.f82, e.f84);
+            assert!(
+                e.f84 < 0x1000 && e.f78 < 0x8000 && e.f80 < footprint,
+                "the flag box, not the footprint column: {quad:x?}"
+            );
+            assert_eq!(
+                *flag_box.get_or_insert(quad),
+                quad,
+                "both arms stamp the same box"
+            );
+            houses.push(h);
+        }
         assert_eq!(
-            w.g.ent[h].f144,
-            crate::mc1::mobs::PLAYER_TARGET,
-            "the claim took: house is player-owned"
+            w.g.dwelling_spawn_dx(houses[0], crate::patches::WorldPatches::LEGACY),
+            footprint,
+            "patched: the pop-out clears the footprint"
         );
         assert_eq!(
-            w.g.ent[h].f80, 0x700,
-            "footprint x-extent must survive possession (else emits spawn on the roof)"
-        );
-        assert_eq!(
-            w.g.ent[h].f82, 0x700,
-            "footprint y-extent must survive possession"
-        );
-
-        // The RETAIL arm lets sub_36FA0's flag-sprite stamp clobber the
-        // extents (the walled-in-defender collapse, DEVIATIONS.md).
-        let h2 = w.g.spawn_creator(45, 0x9000, 0x9000, 0).expect("house 2");
-        w.g.ent[h2].tick70 = 52;
-        w.g.ent[h2].act_life = 2000;
-        w.g.ent[h2].f144 = 0;
-        w.g.ent[h2].f80 = 0x700;
-        w.g.ent[h2].f82 = 0x700;
-        w.g.ent[h2].mail[1] = (0, crate::mc1::mobs::PLAYER_TARGET);
-        w.g.tick_building_live(h2, crate::patches::WorldPatches::RETAIL);
-        assert_eq!(
-            w.g.ent[h2].f144,
-            crate::mc1::mobs::PLAYER_TARGET,
-            "the retail-arm claim took too"
-        );
-        assert_ne!(
-            w.g.ent[h2].f80, 0x700,
-            "retail arm: the flag sprite's extent replaces the footprint"
+            w.g.dwelling_spawn_dx(houses[1], crate::patches::WorldPatches::RETAIL),
+            w.g.ent[houses[1]].f80,
+            "retail: the pop-out rides the flag's +80, onto the roof"
         );
     }
 

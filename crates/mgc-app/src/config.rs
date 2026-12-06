@@ -1182,10 +1182,12 @@ pub struct GameplayPatches {
     /// with the rest of the sim under `--record` / `--replay` — see
     /// [`GameplayPatches::owner_recolor_sim_pin`].
     pub ball_owner_recolor: PatchArm,
-    /// A possessed dwelling keeps its true footprint. Retail's
-    /// owner-flag stamp shrinks it to the flag sprite, so villagers
-    /// and defenders spawn walled-in ON the roof and their corpse
-    /// flames destroy the house you just possessed.
+    /// A possessed dwelling's villagers and defenders spawn beside it.
+    /// Retail's owner-flag stamp shrinks the house's extents to the
+    /// flag sprite and they spawn at x + that extent, walled-in ON the
+    /// roof, so their corpse flames destroy the house you just
+    /// possessed. (The flag box itself — the claimed house's hit
+    /// volume — stays retail's.)
     pub possessed_footprint: PatchArm,
     /// MC2 castle downgrade's 10% mana haircut, computed safely.
     /// Retail's i32 math overflows at the level-7 rung — a maxed
