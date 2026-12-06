@@ -4240,13 +4240,13 @@ impl App {
 
     /// Zoom whichever map surface is showing — the in-flight radar,
     /// or the map screen while it is open (each keeps its own zoom).
-    fn zoom_maps(&mut self, factor: f32) {
+    fn zoom_maps(&mut self, steps: i32) {
         if let Some(r) = &mut self.renderer {
             if r.map_view() {
-                r.zoom_map_screen(factor);
+                r.zoom_map_screen(steps);
                 println!("map zoom: {:.2}x", r.map_screen_mag());
             } else {
-                r.zoom_minimap(factor);
+                r.zoom_minimap(steps);
                 println!("radar zoom: {:.0} tiles", r.minimap_zoom());
             }
         }
@@ -4263,8 +4263,8 @@ impl App {
         match a {
             A::Pause => self.toggle_menu(),
             A::Map if self.screen == Screen::Level => self.toggle_map_view(),
-            A::ZoomIn => self.zoom_maps(0.8),
-            A::ZoomOut => self.zoom_maps(1.25),
+            A::ZoomIn => self.zoom_maps(-1),
+            A::ZoomOut => self.zoom_maps(1),
             A::Respawn => self.pending_respawn = true,
             A::FullStop => {
                 self.pending_full_stop = true;
@@ -11517,12 +11517,12 @@ impl ApplicationHandler for App {
                 // the radar from the map screen).
                 if down {
                     let zoom = match act {
-                        Some(keymap::Action::ZoomIn) => Some(0.8),
-                        Some(keymap::Action::ZoomOut) => Some(1.25),
+                        Some(keymap::Action::ZoomIn) => Some(-1),
+                        Some(keymap::Action::ZoomOut) => Some(1),
                         _ => None,
                     };
-                    if let Some(factor) = zoom {
-                        self.zoom_maps(factor);
+                    if let Some(steps) = zoom {
+                        self.zoom_maps(steps);
                         return;
                     }
                 }

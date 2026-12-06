@@ -624,8 +624,10 @@ pub struct RenderEnhancement {
     /// both map surfaces). 1.0 = the shipped baseline (deliberate;
     /// retail's markers are surface-pixel-scale, near-invisible at
     /// modern resolutions — there is no faithful size to anchor to).
-    /// Any other value switches entity dots to screen-space quads
-    /// whose size no longer varies with minimap zoom.
+    /// Any other value switches entity dots to screen-space quads.
+    /// Every marker, at every scale, grows and shrinks with the map /
+    /// radar zoom (player ruling 2026-12-06: zooming in is itself an
+    /// accessibility lever; the scale multiplies on top).
     pub map_marker_scale: f32,
     /// Swap selected overhead-map dots for miniature sprites of the
     /// thing itself (deliberate deviation): spell jars/tokens, and

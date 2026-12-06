@@ -1147,8 +1147,8 @@ pub fn registry() -> Vec<Spec> {
                 // faithful size; 1.00x is the shipped baseline.
                 faithful: "1.00x",
             },
-            desc: "Tweaks the size of the markers on the map and radar. At any size but 1x, \
-                   markers keep their size as the radar zooms.",
+            desc: "Tweaks the size of the markers on the map and radar. Markers always grow \
+                   and shrink with the map's zoom; this size multiplies on top.",
             ctl: Ctl::Slider {
                 get: |c| c.render.enhancement.map_marker_scale,
                 set: |c, v| c.render.enhancement.map_marker_scale = v,

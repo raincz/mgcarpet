@@ -2062,6 +2062,35 @@ pub const HUD_PANEL_ALPHA: f32 = 0.81;
 /// to a near-whole-world 224 tiles.
 const MINIMAP_ZOOM_MIN: f32 = 32.0;
 const MINIMAP_ZOOM_MAX: f32 = 224.0;
+/// One `+`/`-` rung on both map surfaces: the zoom is
+/// `base · ZOOM_RUNG^step` for an INTEGER step, so the presses walk a
+/// fixed ladder and always land back on the same numbers (repeated
+/// multiplication drifted, and a clamped end stop knocked every later
+/// press off the ladder).
+const ZOOM_RUNG: f32 = 1.25;
+/// The radar's step range: 128·0.8^6 ≈ 33.6 tiles in, 128·1.25^3 =
+/// 250 → clamped to [`MINIMAP_ZOOM_MAX`] out.
+const MINIMAP_STEPS: (i32, i32) = (-6, 3);
+/// The map screen's step range on its span multiplier: 0.8^10 ≈ 0.107
+/// → clamped to 1/8 in, 1.25^2 = 1.5625 → clamped to √2 out.
+const MAP_SCREEN_STEPS: (i32, i32) = (-10, 2);
+const MAP_SCREEN_MULT_MIN: f32 = 0.125;
+
+/// One step along a zoom ladder: the step moves by `delta` within
+/// `steps`, and the value is recomputed from the step alone —
+/// `base · ZOOM_RUNG^step`, clamped to `[lo, hi]` — never from the
+/// previous value, so it cannot drift.
+fn zoom_ladder(
+    step: i32,
+    delta: i32,
+    steps: (i32, i32),
+    base: f32,
+    lo: f32,
+    hi: f32,
+) -> (i32, f32) {
+    let step = (step + delta).clamp(steps.0, steps.1);
+    (step, (base * ZOOM_RUNG.powi(step)).clamp(lo, hi))
+}
 
 fn srgb_to_linear(c: f32) -> f32 {
     if c <= 0.04045 {
@@ -2252,6 +2281,9 @@ pub struct Renderer {
     minimap_bind_group: Option<wgpu::BindGroup>,
     /// Runtime radar zoom (tiles across the disc); `+`/`-` adjust it.
     minimap_zoom: f32,
+    /// The radar's rung on the zoom ladder ([`ZOOM_RUNG`]); 0 = the
+    /// faithful 128 tiles. `minimap_zoom` is derived from it.
+    minimap_step: i32,
     /// Runtime MAP-SCREEN zoom (`+`/`-` while the map is open — a
     /// port addition like the radar zoom, no retail analogue): a
     /// multiplier on the layout's base span. 1.0 = the full default
@@ -2259,6 +2291,9 @@ pub struct Renderer {
     /// the MC1 book). Session-only — never persisted, like the
     /// radar's.
     map_zoom_mult: f32,
+    /// The map screen's rung on the zoom ladder; 0 = multiplier 1.
+    /// `map_zoom_mult` is derived from it.
+    map_zoom_step: i32,
     /// Radar output alpha — HUD transparency (1 = opaque; the MC1
     /// default matches the translucent panels, MC2/opaque = 1).
     minimap_alpha: f32,
@@ -2376,7 +2411,7 @@ pub struct Renderer {
     /// (`set_marker_scale`; opt-in deviation). 1.0 = the baseline:
     /// dots baked into the map texture as tile texels. Any other value
     /// lifts the dots out of the bake into `screen_dots`, drawn
-    /// screen-space at a size that no longer varies with radar zoom.
+    /// screen-space at the same zoom-following size, times the scale.
     marker_scale: f32,
     /// The self-contrast marker halo (`autocontrasting_markers`,
     /// default on): the dot rings, the stamps' rings (`MapStamp::halo`
@@ -3958,7 +3993,9 @@ impl Renderer {
             minimap_globals_buf,
             minimap_bind_group: None,
             minimap_zoom: MINIMAP_ZOOM,
+            minimap_step: 0,
             map_zoom_mult: 1.0,
+            map_zoom_step: 0,
             minimap_alpha: 1.0,
             overlay_fade: 0.0,
             marker_layer_pipeline,
@@ -4145,10 +4182,10 @@ impl Renderer {
 
     /// Marker-size multiplier for the overhead maps' entity dots and
     /// icon stamps (opt-in deviation). 1.0 = the baseline: dots baked
-    /// into the map texture as tile texels, growing with radar zoom.
-    /// Any other value draws the dots screen-space at a constant size
-    /// (zoom-compensated) and scales the icon stamps to match. Dots
-    /// take effect at the next map recompose (every sim tick).
+    /// into the map texture as tile texels. Any other value draws the
+    /// dots screen-space, scaled, and scales the icon stamps to match.
+    /// Either way every marker grows and shrinks with the map zoom.
+    /// Dots take effect at the next map recompose (every sim tick).
     pub fn set_marker_scale(&mut self, scale: f32) {
         self.marker_scale = scale.clamp(0.25, 8.0);
     }
@@ -4600,18 +4637,26 @@ impl Renderer {
         self.overlay_fade = fade.clamp(0.0, 1.0);
     }
 
-    /// Multiply the radar zoom (tiles across the disc), clamped to a
-    /// sane range. `factor` < 1 zooms in (fewer tiles), > 1 zooms out.
-    /// Bound to `+`/`-` in the app (MC2/MC1 runtime radar zoom).
-    pub fn zoom_minimap(&mut self, factor: f32) {
-        self.minimap_zoom = (self.minimap_zoom * factor).clamp(MINIMAP_ZOOM_MIN, MINIMAP_ZOOM_MAX);
+    /// Step the radar zoom (tiles across the disc) `steps` rungs along
+    /// the [`ZOOM_RUNG`] ladder: negative zooms in (fewer tiles),
+    /// positive out, within [`MINIMAP_STEPS`]. Bound to `+`/`-` in the
+    /// app (MC2/MC1 runtime radar zoom).
+    pub fn zoom_minimap(&mut self, steps: i32) {
+        (self.minimap_step, self.minimap_zoom) = zoom_ladder(
+            self.minimap_step,
+            steps,
+            MINIMAP_STEPS,
+            MINIMAP_ZOOM,
+            MINIMAP_ZOOM_MIN,
+            MINIMAP_ZOOM_MAX,
+        );
     }
 
     pub fn minimap_zoom(&self) -> f32 {
         self.minimap_zoom
     }
 
-    /// Zoom the MAP SCREEN by a factor — the `+`/`-` keys while it is
+    /// Zoom the MAP SCREEN — the `+`/`-` keys while it is
     /// open (a port addition like [`Self::zoom_minimap`], deliberate;
     /// retail's book map has no zoom). Multiplier clamped to
     /// [1/8, √2]: from a 32-tile crop on the MC1 book out to the span
@@ -4619,8 +4664,18 @@ impl Renderer {
     /// diagonal is base·√2, so the top stop keeps every corner on the
     /// pane at any heading (player ask: at 1x a 45° heading clipped
     /// the tip). Session-only, never persisted.
-    pub fn zoom_map_screen(&mut self, factor: f32) {
-        self.map_zoom_mult = (self.map_zoom_mult * factor).clamp(0.125, std::f32::consts::SQRT_2);
+    ///
+    /// `steps` rungs along the [`ZOOM_RUNG`] ladder, within
+    /// [`MAP_SCREEN_STEPS`]; negative zooms in.
+    pub fn zoom_map_screen(&mut self, steps: i32) {
+        (self.map_zoom_step, self.map_zoom_mult) = zoom_ladder(
+            self.map_zoom_step,
+            steps,
+            MAP_SCREEN_STEPS,
+            1.0,
+            MAP_SCREEN_MULT_MIN,
+            std::f32::consts::SQRT_2,
+        );
     }
 
     /// The map screen's current magnification (1 = the full default
@@ -6808,20 +6863,27 @@ impl Renderer {
                 ))
             };
             if let Some((cx, cy, hx, hy, zoom, round, aspect, scale)) = surface {
-                // Marker-size deviation: the dots lifted out of the
-                // texture bake draw first (under the stamps/ants, the
-                // baked layer's z-order). A size-1 dot spans one tile
-                // of the surface at its DEFAULT zoom — identical to
-                // the baked texel on an unzoomed map screen — and is
-                // zoom-INVARIANT on both surfaces (`+`/`-` never
-                // resizes markers), times the scale.
+                // ⭐ MARKERS SCALE WITH THE MAP, ALWAYS (player ruling
+                // 2026-12-06). The baked dot is a tile texel, so it
+                // grows as `+` zooms in; the screen-space dots (any
+                // marker scale but 1, or the halo on — the default)
+                // used to be sized off the DEFAULT zoom and stayed
+                // constant, so whether `+` grew the markers depended
+                // on two unrelated options. Now a size-1 dot spans one
+                // tile at the CURRENT zoom — exactly the baked texel —
+                // times the marker scale, and the icon stamps take the
+                // same zoom gain. Zooming in is itself a way to make
+                // markers bigger; the marker scale multiplies on top.
+                let default_zoom = if self.map_view {
+                    self.map_pane_zoom_base(aspect)
+                } else {
+                    MINIMAP_ZOOM
+                };
+                let zoom_gain = default_zoom / zoom;
+                // Dots draw first (under the stamps/ants, the baked
+                // layer's z-order).
                 if !self.screen_dots.is_empty() {
-                    let default_zoom = if self.map_view {
-                        self.map_pane_zoom_base(aspect)
-                    } else {
-                        MINIMAP_ZOOM
-                    };
-                    let dot_px = self.marker_scale * 2.0 * hx.min(hy) / default_zoom;
+                    let dot_px = self.marker_scale * 2.0 * hx.min(hy) / zoom;
                     stamp_quads = project_map_dots(
                         &self.screen_dots,
                         cx,
@@ -6843,7 +6905,17 @@ impl Renderer {
                     );
                 }
                 stamp_quads.extend(self.map_stamp_quads(
-                    cx, cy, hx, hy, cam.x, cam.z, cam.yaw, zoom, round, aspect, scale,
+                    cx,
+                    cy,
+                    hx,
+                    hy,
+                    cam.x,
+                    cam.z,
+                    cam.yaw,
+                    zoom,
+                    round,
+                    aspect,
+                    scale * zoom_gain,
                 ));
                 if let Some(path) = &self.map_path {
                     stamp_quads.extend(project_guide_path(
@@ -8825,5 +8897,69 @@ mod tests {
             1.0,
         );
         assert!(none.is_empty());
+    }
+
+    /// The `+`/`-` zoom walks a fixed ladder: any press sequence lands
+    /// on the value its net step names, so mashing past an end stop
+    /// and coming back returns EXACTLY to the default, and every rung
+    /// reads the same number every time.
+    #[test]
+    fn map_zoom_walks_a_fixed_ladder() {
+        let radar = |step, delta| {
+            zoom_ladder(
+                step,
+                delta,
+                MINIMAP_STEPS,
+                MINIMAP_ZOOM,
+                MINIMAP_ZOOM_MIN,
+                MINIMAP_ZOOM_MAX,
+            )
+        };
+        let (mut step, mut zoom) = (0, MINIMAP_ZOOM);
+        let mut out_rungs = Vec::new();
+        for _ in 0..20 {
+            (step, zoom) = radar(step, 1); // far past the outer stop
+            out_rungs.push(zoom);
+        }
+        assert_eq!(zoom, MINIMAP_ZOOM_MAX);
+        for _ in 0..MINIMAP_STEPS.1 {
+            (step, zoom) = radar(step, -1);
+        }
+        assert_eq!(
+            (step, zoom),
+            (0, MINIMAP_ZOOM),
+            "back on the default rung, exactly"
+        );
+        for _ in 0..40 {
+            (step, zoom) = radar(step, -1); // far past the inner stop
+        }
+        assert_eq!(step, MINIMAP_STEPS.0);
+        assert!(zoom >= MINIMAP_ZOOM_MIN && zoom < MINIMAP_ZOOM_MIN * ZOOM_RUNG);
+        let (_, again) = radar(MINIMAP_STEPS.0 + 1, -1);
+        assert_eq!(
+            again, zoom,
+            "a rung reads the same number however it was reached"
+        );
+        assert_eq!(out_rungs[0], 160.0);
+
+        let map = |step, delta| {
+            zoom_ladder(
+                step,
+                delta,
+                MAP_SCREEN_STEPS,
+                1.0,
+                MAP_SCREEN_MULT_MIN,
+                std::f32::consts::SQRT_2,
+            )
+        };
+        let (mut step, mut mult) = (0, 1.0);
+        for _ in 0..30 {
+            (step, mult) = map(step, -1);
+        }
+        assert_eq!(mult, MAP_SCREEN_MULT_MIN);
+        for _ in 0..(-MAP_SCREEN_STEPS.0) {
+            (step, mult) = map(step, 1);
+        }
+        assert_eq!((step, mult), (0, 1.0));
     }
 }
