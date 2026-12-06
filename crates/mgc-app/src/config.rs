@@ -649,6 +649,9 @@ pub struct RenderEnhancement {
     /// at every marker scale. Scenery, civilians and spell effects
     /// carry none. Also lifts the dots to screen-space quads at marker
     /// scale 1 (the baked texel cannot take a ring).
+    /// Also blinks a DARK team's claimed mana against a bright-ish grey
+    /// instead of its near-black retail shade (`entities::mana_blink_off`),
+    /// so that mana no longer passes for a monster dot.
     pub autocontrasting_markers: bool,
     /// Fog the fullscreen map beyond the world's true extent
     /// (deliberate deviation): the world wraps toroidally, so the

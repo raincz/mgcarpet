@@ -627,6 +627,7 @@ fn mc2_map_dots(
     env: Mc2MapEnv,
     turn: u32,
     icon_swapped: &std::collections::HashSet<u16>,
+    mana_contrast: bool,
 ) -> Vec<mgc_render::MapDot> {
     let team_tab = mc2_team_tab(env);
     // Map-type colours (GameUI.cpp:1043-63): v92 = the unit fill,
@@ -736,7 +737,16 @@ fn mc2_map_dots(
             // (10,40) wizard grave drew in the mana colour
             // (player-reported 2026-09-07); retail draws it in
             // UNPOSSESSED_BUILDING2 pink like a wild dwelling.
-            (10, 0x27 | 0x39) => linked_blink(p.team),
+            (10, 0x27 | 0x39) => match team(p.team) {
+                Some((bright, dark)) => {
+                    if blink3 {
+                        bright
+                    } else {
+                        mana_blink_off(palette, bright, dark, mana_contrast)
+                    }
+                }
+                None => v91,
+            },
             (10, 0x4E) => {
                 if !p.player_owned {
                     continue;
@@ -822,6 +832,9 @@ pub fn dot_wants_halo(class: u8, model: u8) -> bool {
     )
 }
 
+/// The retail dot set — [`map_dots_from_poses_with`] without the
+/// dark-mana contrast.
+#[allow(clippy::too_many_arguments)]
 pub fn map_dots_from_poses(
     game: GameId,
     poses: &[LivePose],
@@ -832,8 +845,68 @@ pub fn map_dots_from_poses(
     turn: u32,
     icon_swapped: &std::collections::HashSet<u16>,
 ) -> Vec<mgc_render::MapDot> {
+    map_dots_from_poses_with(
+        game,
+        poses,
+        palette,
+        clrd,
+        owned_buildings,
+        env,
+        turn,
+        icon_swapped,
+        false,
+    )
+}
+
+/// The grey a DARK team's mana ball blinks against under the
+/// dark-mana contrast ([`mana_blink_off`]): bright-ish, well short of
+/// player 1's white mana (which blinks white on dark).
+const MANA_CONTRAST_GREY: [u8; 3] = [150, 150, 150];
+
+/// A claimed mana ball's off-phase colour (player design 2026-12-06,
+/// rides `autocontrasting_markers`). Retail blinks a ball between its
+/// team PRIMARY and a darker shade; for a dark team (MC2's brown and
+/// dark purple by day, brown and dark green by night, MC1's dark
+/// grey-brown) both phases sit near black, so its mana read as just
+/// another black monster dot — the ring could not help, monsters wear
+/// the same one. With `contrast` on, a primary that is perceptually
+/// closer to black than to white blinks against
+/// [`MANA_CONTRAST_GREY`] instead; every other team keeps its retail
+/// shade. Measured (OKLab, black vs white distance): MC2 day purple
+/// 0.50/0.51 and brown 0.44/0.57, night brown 0.29/0.71 and green
+/// 0.47/0.55, MC1 team 7 0.41/0.59 flip; the next-darkest team (MC2
+/// day indigo, L 0.56) does not.
+fn mana_blink_off(palette: &[[u8; 4]; 256], primary: u8, off: u8, contrast: bool) -> u8 {
+    if !contrast {
+        return off;
+    }
+    let c = palette[primary as usize];
+    let rgb = [c[0], c[1], c[2]].map(|v| v as f32 / 255.0);
+    let dark = mgc_render::perceptual_distance(rgb, [0.0; 3])
+        < mgc_render::perceptual_distance(rgb, [1.0; 3]);
+    if dark {
+        nearest_palette_index(palette, MANA_CONTRAST_GREY)
+    } else {
+        off
+    }
+}
+
+/// [`map_dots_from_poses`] with the dark-mana contrast
+/// (`mana_contrast`, [`mana_blink_off`]).
+#[allow(clippy::too_many_arguments)]
+pub fn map_dots_from_poses_with(
+    game: GameId,
+    poses: &[LivePose],
+    palette: &[[u8; 4]; 256],
+    clrd: Option<&[u8]>,
+    owned_buildings: bool,
+    env: Mc2MapEnv,
+    turn: u32,
+    icon_swapped: &std::collections::HashSet<u16>,
+    mana_contrast: bool,
+) -> Vec<mgc_render::MapDot> {
     if game == GameId::Mc2 {
-        return mc2_map_dots(poses, palette, clrd, env, turn, icon_swapped);
+        return mc2_map_dots(poses, palette, clrd, env, turn, icon_swapped, mana_contrast);
     }
     let blink = (turn >> 3) & 1 == 0;
     // MC2's linked-building flash phase (`colorIndex_121[3]`, the
@@ -905,7 +978,11 @@ pub fn map_dots_from_poses(
             // this arm is where it already drew — the 57 keeps that.)
             (10, 39 | 57) => {
                 if let Some((v, b)) = team {
-                    if blink { v } else { b }
+                    if blink {
+                        v
+                    } else {
+                        mana_blink_off(palette, v, b, mana_contrast)
+                    }
                 } else {
                     WILD_BALL
                 }
@@ -3665,6 +3742,32 @@ mod tests {
             player_start_seat(GameId::Mc2, &pkg.things.things, 0),
             Some((77.5, 222.5)),
             "the (3,4) fallback start marker"
+        );
+    }
+
+    /// The dark-mana contrast: a DARK team's ball (MC2 day brown and
+    /// purple) blinks against the bright-ish grey; a light team keeps
+    /// its retail off shade; with the option off nothing changes.
+    #[test]
+    fn dark_team_mana_blinks_against_grey() {
+        let mut pal = [[0u8, 0, 0, 255]; 256];
+        pal[10] = [97, 77, 52, 255]; // MC2 day brown (team 6)
+        pal[11] = [36, 24, 20, 255]; // its retail off shade
+        pal[12] = [150, 150, 150, 255]; // the palette's grey
+        pal[13] = [239, 146, 146, 255]; // MC2 pink (team 5)
+        pal[14] = [138, 52, 52, 255];
+        pal[15] = [130, 77, 113, 255]; // MC2 day dark purple (team 4)
+        assert_eq!(mana_blink_off(&pal, 10, 11, true), 12, "brown → grey");
+        assert_eq!(mana_blink_off(&pal, 15, 11, true), 12, "dark purple → grey");
+        assert_eq!(
+            mana_blink_off(&pal, 13, 14, true),
+            14,
+            "pink keeps its shade"
+        );
+        assert_eq!(
+            mana_blink_off(&pal, 10, 11, false),
+            11,
+            "option off: retail"
         );
     }
 }

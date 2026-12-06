@@ -159,6 +159,13 @@ fn oklab(c: [f32; 3]) -> [f32; 3] {
     ]
 }
 
+/// The perceptual (OKLab) distance between two sRGB (0..1) colours —
+/// the yardstick the halo ink and the app's dark-mana blink use.
+pub fn perceptual_distance(a: [f32; 3], b: [f32; 3]) -> f32 {
+    let (a, b) = (oklab(a), oklab(b));
+    ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt()
+}
+
 /// The grey levels (sRGB) the ground-aware halo picks from: nine,
 /// evenly from black up to [`HALO_GREY_MAX`].
 const HALO_GREYS: usize = 9;

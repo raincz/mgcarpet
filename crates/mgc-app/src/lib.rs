@@ -3841,7 +3841,7 @@ impl App {
                             icons_grew = capture_marker_icons(&mut sess.level, &poses);
                         }
                         let swapped = dot_swap_set(&sess.level, &self.cfg);
-                        sess.level.map_dots = entities::map_dots_from_poses(
+                        sess.level.map_dots = entities::map_dots_from_poses_with(
                             sess.level.game,
                             &poses,
                             &sess.level.palette_rgba,
@@ -3850,6 +3850,7 @@ impl App {
                             sess.level.mc2_env,
                             sess.sim.tick as u32,
                             &swapped,
+                            self.cfg.render.enhancement.autocontrasting_markers,
                         );
                         sess.level.map_stamps = entities::map_stamps_from_poses(
                             sess.level.game,
@@ -6476,7 +6477,7 @@ impl App {
             icons_grew =
                 self.cfg.render.enhancement.map_marker_icons && capture_marker_icons(level, &poses);
             let swapped = dot_swap_set(level, &self.cfg);
-            level.map_dots = entities::map_dots_from_poses(
+            level.map_dots = entities::map_dots_from_poses_with(
                 level.game,
                 &poses,
                 &level.palette_rgba,
@@ -6487,6 +6488,7 @@ impl App {
                 // tick; MC2's colorIndex_121 phases divide it.
                 sim.tick as u32,
                 &swapped,
+                self.cfg.render.enhancement.autocontrasting_markers,
             );
             level.map_stamps = entities::map_stamps_from_poses(
                 level.game,

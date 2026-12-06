@@ -1187,7 +1187,8 @@ pub fn registry() -> Vec<Spec> {
             cfg_path: "render.enhancement.autocontrasting_markers",
             read: toggle!(c => render.enhancement.autocontrasting_markers),
             desc: "Highlights important map markers with a thin contrasting outline, so they stand \
-                   out on any terrain.",
+                   out on any terrain. Dark wizards' mana also blinks against grey, so it can't \
+                   be mistaken for a monster.",
             ctl: Ctl::Toggle {
                 set: |c, v| c.render.enhancement.autocontrasting_markers = v,
                 descs: ["Plain markers", "Outlined markers"],
