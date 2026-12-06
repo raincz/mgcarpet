@@ -489,7 +489,9 @@ pub fn mc1_move_duel_with<'p>(
         // during a boost only the RESISTING press passes the bounds test
         // (the boosted target sits outside the ±80 band), and the latch is
         // what ends the burst at the token's next pass (:65146-50).
-        if !inp.no_command && let Some((sp, sf)) = inp.analog {
+        if !inp.no_command
+            && let Some((sp, sf)) = inp.analog
+        {
             dir = analog_command(st, sp, sf);
         } else if !inp.no_command {
             if inp.speed_up && st.tgt_speed < 80 {
