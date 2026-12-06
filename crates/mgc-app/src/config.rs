@@ -662,6 +662,15 @@ pub struct RenderEnhancement {
     /// shows duplicates (its zoom caps under half a world), so this
     /// covers only the map screens.
     pub map_extent_fog: bool,
+    /// Zoomed in, map tiles stop being flat squares: each tile draws
+    /// as its terrain type's own texture shrunk to 8×8 (oriented like
+    /// the 3D terrain, so shorelines and wall footprints join into
+    /// their true outlines), lit by the retail map's shading smoothly
+    /// interpolated between tile centres (no shade steps on plains).
+    /// Fades in once a tile spans ~3 screen pixels; the default zooms
+    /// stay the retail blocks. Player idea 2026-12-06; DEFAULT ON (the
+    /// Visuals preset; off under Classic) since the same day's playtest.
+    pub map_texture_edges: bool,
     /// Beyond Sight reveals TRIGGER AREAS on the map surfaces
     /// (player-set 2026-09-30; neither original shows them at all,
     /// and until now only the `render.debug.map_trigger_areas` overlay
@@ -706,6 +715,7 @@ impl Default for RenderEnhancement {
             map_marker_icons: true,
             autocontrasting_markers: true,
             map_extent_fog: true,
+            map_texture_edges: true,
             map_beyond_sight_areas: true,
             fire: FireEffects::Enhanced,
             lightning: LightningEffects::Enhanced,

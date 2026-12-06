@@ -46,6 +46,7 @@ pub const PINS: &[(&str, Pin)] = &[
     ("render.enhancement.map_owned_buildings", Pin::Fair),
     ("render.enhancement.expose_jar_spells", Pin::Fair),
     ("render.enhancement.map_extent_fog", Pin::Fair),
+    ("render.enhancement.map_texture_edges", Pin::Fair),
     ("render.enhancement.map_beyond_sight_areas", Pin::Fair),
     ("render.debug.health_bars", Pin::Fair),
     ("render.debug.autoaim_hints", Pin::Fair),

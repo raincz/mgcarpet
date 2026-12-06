@@ -3726,6 +3726,11 @@ impl App {
                     r.set_extent_fog(self.cfg.render.enhancement.map_extent_fog);
                 }
             }
+            "render.enhancement.map_texture_edges" => {
+                if let Some(r) = &mut self.renderer {
+                    r.set_map_texture_edges(self.cfg.render.enhancement.map_texture_edges);
+                }
+            }
             "render.enhancement.autocontrasting_markers" => {
                 if let Some(r) = &mut self.renderer {
                     r.set_marker_halo(self.cfg.render.enhancement.autocontrasting_markers);
@@ -10319,6 +10324,7 @@ impl ApplicationHandler for App {
                 renderer.set_marker_scale(self.cfg.render.enhancement.map_marker_scale);
                 renderer.set_marker_halo(self.cfg.render.enhancement.autocontrasting_markers);
                 renderer.set_extent_fog(self.cfg.render.enhancement.map_extent_fog);
+                renderer.set_map_texture_edges(self.cfg.render.enhancement.map_texture_edges);
                 renderer.set_fog_distance(self.cfg.render.preference.fog_distance as f32);
                 renderer.set_hud_transparent(self.hud_transparent());
                 renderer.set_reflections(self.cfg.render.preference.reflections);

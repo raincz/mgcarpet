@@ -400,6 +400,7 @@ pub const VISUALS_PRESET: PresetGroup = PresetGroup {
         "render.enhancement.map_marker_icons",
         "render.enhancement.autocontrasting_markers",
         "render.enhancement.map_extent_fog",
+        "render.enhancement.map_texture_edges",
         "render.enhancement.map_beyond_sight_areas",
         "render.enhancement.mc2_fancy_exit",
     ],
@@ -437,6 +438,7 @@ pub const VISUALS_PRESET: PresetGroup = PresetGroup {
         enh.map_marker_icons = enhanced;
         enh.autocontrasting_markers = enhanced;
         enh.map_extent_fog = enhanced;
+        enh.map_texture_edges = enhanced;
         enh.map_beyond_sight_areas = enhanced;
         enh.mc2_fancy_exit = enhanced;
     },
@@ -1263,6 +1265,22 @@ pub fn registry() -> Vec<Spec> {
                     "Things repeat on the map",
                     "The map has soft edges centered on the player",
                 ],
+            },
+        },
+        Spec {
+            domain: Render,
+            group: "render · enhancement",
+            label: "map_texture_edges",
+            class: Enhancement,
+            key: None,
+            cli: None,
+            cfg_path: "render.enhancement.map_texture_edges",
+            read: toggle!(c => render.enhancement.map_texture_edges),
+            desc: "When zoomed in on the map, tiles take the shape of their terrain - coastlines \
+                   and walls follow their true outlines instead of square blocks.",
+            ctl: Ctl::Toggle {
+                set: |c, v| c.render.enhancement.map_texture_edges = v,
+                descs: ["Square map tiles", "Map tiles shaped by their terrain"],
             },
         },
         Spec {

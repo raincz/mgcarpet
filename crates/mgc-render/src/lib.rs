@@ -226,6 +226,84 @@ fn halo_ink_tint(ink: [f32; 3], alpha: f32) -> [f32; 4] {
     ]
 }
 
+/// Side of one terrain texture on the map ([`map_edge_mask`]): each
+/// 32×32 atlas cell box-filtered to 8×8 — a map-scale rendering of the
+/// tile, its shapes (a shoreline's curve, a wall's footprint) kept, the
+/// texture grain softened.
+pub const MASK_CELL: usize = 8;
+
+/// The map's pre-rendered terrain tiles (`map_texture_edges`, an
+/// opt-in enhancement): every terrain-atlas cell shrunk to
+/// [`MASK_CELL`]² sRGB texels, laid out like the atlas (8 cells a row).
+/// A terrain type always looks the same wherever it sits (player
+/// 2026-12-06: transitions between two terrains are fixed pieces), so
+/// the map draws each tile as its type's shrunken texture — oriented —
+/// lit by the tile's own map shading, smoothly interpolated across tile
+/// centres. Measured: a type's texture mean sits within a few RGB steps
+/// of its map colour on every common type (MC1 water (53,86,126) vs
+/// (48,81,121), grass (104,92,20) vs (101,89,20)), so the texture's own
+/// colours are the map's.
+///
+/// Also returned, two texels per type (`width = cells`, 2 rows): row 0
+/// the texture's MEAN colour, row 1 the type's flat map colour
+/// (`palette[tile_colors[type]]`) — the shader reads a tile's shading
+/// as its baked map colour's brightness over that flat colour's.
+/// Returns `(mask_rgba, mask_w, mask_h, means_rgba, cells)`.
+pub fn map_edge_mask(
+    atlas: &[u8],
+    palette: &[[u8; 3]; 256],
+    tile_colors: &[u8; 256],
+) -> (Vec<u8>, u32, u32, Vec<u8>, u32) {
+    let per_row = ATLAS_WIDTH / ATLAS_CELL;
+    let rows = atlas.len() / (ATLAS_WIDTH * ATLAS_CELL);
+    let cells = rows * per_row;
+    let k = ATLAS_CELL / MASK_CELL;
+    let (mw, mh) = (per_row * MASK_CELL, rows * MASK_CELL);
+    let mut mask = vec![0u8; mw * mh * 4];
+    let w = cells.max(1);
+    let mut means = vec![0u8; w * 2 * 4];
+    for cell in 0..cells {
+        let (cx, cy) = ((cell % per_row) * ATLAS_CELL, (cell / per_row) * ATLAS_CELL);
+        let mut total = [0u32; 3];
+        for my in 0..MASK_CELL {
+            for mx in 0..MASK_CELL {
+                let mut acc = [0u32; 3];
+                for y in 0..k {
+                    for x in 0..k {
+                        let q = atlas[(cy + my * k + y) * ATLAS_WIDTH + cx + mx * k + x];
+                        let c = palette[q as usize];
+                        for i in 0..3 {
+                            acc[i] += c[i] as u32;
+                        }
+                    }
+                }
+                let o =
+                    (((cell / per_row) * MASK_CELL + my) * mw + (cell % per_row) * MASK_CELL + mx)
+                        * 4;
+                for i in 0..3 {
+                    mask[o + i] = (acc[i] / (k * k) as u32) as u8;
+                    total[i] += acc[i];
+                }
+                mask[o + 3] = 255;
+            }
+        }
+        for i in 0..3 {
+            means[cell * 4 + i] = (total[i] / (ATLAS_CELL * ATLAS_CELL) as u32) as u8;
+        }
+        means[cell * 4 + 3] = 255;
+        let base = palette[tile_colors[cell.min(255)] as usize];
+        means[(w + cell) * 4..][..3].copy_from_slice(&base);
+        means[(w + cell) * 4 + 3] = 255;
+    }
+    (
+        mask,
+        mw.max(1) as u32,
+        mh.max(1) as u32,
+        means,
+        cells as u32,
+    )
+}
+
 /// The map's per-tile GROUND colour (sRGB 0..1) for the halo ink: the
 /// composed map texture (terrain + area overlay; the halo's dots are
 /// never baked into it), each tile the mean of its 3×3 toroidal
@@ -2554,6 +2632,11 @@ pub struct Renderer {
     has_deep_water: bool,
     /// Overhead map texture, rewritten when terrain/entities change.
     map_tex: Option<wgpu::Texture>,
+    /// The map edge mask is on (`set_map_texture_edges`).
+    map_texture_edges: bool,
+    /// Terrain types the edge mask covers (the atlas cell count); 0 =
+    /// a level without an atlas, where the mask never engages.
+    mask_cells: u32,
 }
 
 #[derive(Debug)]
@@ -3105,6 +3188,49 @@ impl Renderer {
                         binding: 3,
                         visibility: wgpu::ShaderStages::FRAGMENT,
                         ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                        count: None,
+                    },
+                    // The edge mask (`map_texture_edges`): tile types,
+                    // tile orientation (angle bits 4-6), the shrunken
+                    // atlas and its per-type means.
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 4,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Uint,
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 5,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Uint,
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 6,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 7,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
                         count: None,
                     },
                 ],
@@ -4075,6 +4201,8 @@ impl Renderer {
             water_blocks: Vec::new(),
             has_deep_water: false,
             map_tex: None,
+            map_texture_edges: false,
+            mask_cells: 0,
             smooth_shading: false,
             fog_distance: DEFAULT_FOG_TILES,
             horizon_cull: true,
@@ -4294,6 +4422,22 @@ impl Renderer {
     /// `autocontrasting_markers` option, default on): the dot rings,
     /// the 1x dot lift, and the icon miniatures' rings alike. See
     /// [`MARKER_HALO_ALPHA`].
+    /// The map edge mask ([`map_edge_mask`]): zoomed in, tile edges
+    /// follow the terrain textures' own shapes instead of square blocks.
+    pub fn set_map_texture_edges(&mut self, on: bool) {
+        self.map_texture_edges = on;
+    }
+
+    /// `fx.w` for the map shader: the covered type count while the
+    /// edge mask is on, else 0.
+    fn mask_cells_live(&self) -> f32 {
+        if self.map_texture_edges {
+            self.mask_cells as f32
+        } else {
+            0.0
+        }
+    }
+
     pub fn set_marker_halo(&mut self, on: bool) {
         self.marker_halo = on;
     }
@@ -5348,6 +5492,75 @@ impl Renderer {
         );
         let map_view = map_tex.create_view(&Default::default());
         let sight_view = self.sight_tex.create_view(&Default::default());
+        // The edge mask: the shrunken atlas + per-type means (1×1
+        // dummies on a level without an atlas — `mask_cells` 0 keeps
+        // the shader off them).
+        let (mask_rgba, mask_w, mask_h, means_rgba, cells) = match &level.atlas {
+            Some(a) => map_edge_mask(a, &level.palette, &level.tile_colors),
+            None => (vec![0; 4], 1, 1, vec![0; 8], 0),
+        };
+        self.mask_cells = cells;
+        let unorm_tex = |label: &str, rgba: &[u8], w: u32, h: u32| {
+            let extent = wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            };
+            let tex = self.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: extent,
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                // sRGB: loads come back LINEAR, like the map texture's,
+                // so the shading ratios are taken in light, not codes.
+                format: wgpu::TextureFormat::Rgba8UnormSrgb,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
+            self.queue.write_texture(
+                tex.as_image_copy(),
+                rgba,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(w * 4),
+                    rows_per_image: None,
+                },
+                extent,
+            );
+            tex.create_view(&Default::default())
+        };
+        let mask_view = unorm_tex("map edge mask", &mask_rgba, mask_w, mask_h);
+        let means_view = unorm_tex(
+            "map edge mask means",
+            &means_rgba,
+            (means_rgba.len() / 8) as u32,
+            2,
+        );
+        let [type_tex, _, angle_tex, _] = self
+            .plane_texs
+            .as_ref()
+            .expect("the planes upload before the map");
+        let type_view = type_tex.create_view(&Default::default());
+        let angle_view = angle_tex.create_view(&Default::default());
+        let mask_entries = [
+            wgpu::BindGroupEntry {
+                binding: 4,
+                resource: wgpu::BindingResource::TextureView(&type_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 5,
+                resource: wgpu::BindingResource::TextureView(&angle_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 6,
+                resource: wgpu::BindingResource::TextureView(&mask_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 7,
+                resource: wgpu::BindingResource::TextureView(&means_view),
+            },
+        ];
         self.map_bind_group = Some(self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("map"),
             layout: &self.map_bind_group_layout,
@@ -5368,6 +5581,10 @@ impl Renderer {
                     binding: 3,
                     resource: wgpu::BindingResource::Sampler(&self.sight_sampler),
                 },
+                mask_entries[0].clone(),
+                mask_entries[1].clone(),
+                mask_entries[2].clone(),
+                mask_entries[3].clone(),
             ],
         }));
         // The in-flight minimap shares the world map texture but has its
@@ -5392,6 +5609,10 @@ impl Renderer {
                     binding: 3,
                     resource: wgpu::BindingResource::Sampler(&self.sight_sampler),
                 },
+                mask_entries[0].clone(),
+                mask_entries[1].clone(),
+                mask_entries[2].clone(),
+                mask_entries[3].clone(),
             ],
         }));
         self.map_tex = Some(map_tex);
@@ -7183,8 +7404,8 @@ impl Renderer {
                 MAP_TILES as f32, // world period for the toroidal wrap
                 self.sight_mist.0,
                 self.sight_mist.1,
-                self.greyscale, // the death greyscale (map.wgsl fx.z)
-                0.0,
+                self.greyscale,         // the death greyscale (map.wgsl fx.z)
+                self.mask_cells_live(), // the edge mask (map.wgsl fx.w)
             ];
             self.queue
                 .write_buffer(&self.map_globals_buf, 0, bytemuck::cast_slice(&map_globals));
@@ -7209,8 +7430,8 @@ impl Renderer {
                 MAP_TILES as f32,   // world period for the toroidal wrap
                 self.sight_mist.0,
                 self.sight_mist.1,
-                self.greyscale, // the death greyscale (map.wgsl fx.z)
-                0.0,
+                self.greyscale,         // the death greyscale (map.wgsl fx.z)
+                self.mask_cells_live(), // the edge mask (map.wgsl fx.w)
             ];
             self.queue.write_buffer(
                 &self.minimap_globals_buf,
@@ -9189,5 +9410,40 @@ mod tests {
                 assert_eq!(r[1].fract(), 0.0, "on the pixel grid: {r:?}");
             }
         }
+    }
+
+    /// The edge mask shrinks each atlas cell to MASK_CELL² by box
+    /// filtering, keeps the cell layout, and records each cell's mean.
+    #[test]
+    fn map_edge_mask_box_filters_each_cell_and_records_its_mean() {
+        let mut palette = [[0u8; 3]; 256];
+        palette[1] = [200, 100, 0];
+        palette[2] = [0, 0, 200];
+        // One atlas row (8 cells): cell 0 = left half colour 1, right
+        // half colour 2; cell 1 = all colour 2; the rest index 0.
+        let mut atlas = vec![0u8; ATLAS_WIDTH * ATLAS_CELL];
+        for y in 0..ATLAS_CELL {
+            for x in 0..ATLAS_CELL {
+                atlas[y * ATLAS_WIDTH + x] = if x < ATLAS_CELL / 2 { 1 } else { 2 };
+                atlas[y * ATLAS_WIDTH + ATLAS_CELL + x] = 2;
+            }
+        }
+        let mut tile_colors = [0u8; 256];
+        tile_colors[0] = 1;
+        let (mask, w, h, means, cells) = map_edge_mask(&atlas, &palette, &tile_colors);
+        assert_eq!((w, h, cells), (64, 8, 8));
+        let at = |x: usize, y: usize| &mask[(y * w as usize + x) * 4..][..3];
+        assert_eq!(at(0, 0), &[200, 100, 0], "cell 0 left keeps its colour");
+        assert_eq!(at(7, 7), &[0, 0, 200], "cell 0 right keeps its colour");
+        assert_eq!(at(8, 3), &[0, 0, 200], "cell 1 starts at x = MASK_CELL");
+        assert_eq!(
+            &means[..3],
+            &[100, 50, 100],
+            "cell 0's mean is the half-and-half mix"
+        );
+        assert_eq!(&means[4..7], &[0, 0, 200]);
+        // Row 1: each type's flat map colour.
+        assert_eq!(&means[8 * 4..][..3], &[200, 100, 0], "type 0's map colour");
+        assert_eq!(&means[9 * 4..][..3], &[0, 0, 0]);
     }
 }

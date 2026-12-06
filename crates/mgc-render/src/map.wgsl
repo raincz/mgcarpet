@@ -24,7 +24,8 @@ struct MapGlobals {
     mode: vec4<f32>,
     // x = Beyond-Sight ripple strength (0 = off), y = its animation
     // clock in seconds, z = the death greyscale amount (retail's
-    // black-and-white palette greys the radar with everything else)
+    // black-and-white palette greys the radar with everything else),
+    // w = the map tiles' covered type count (0 = off)
     fx: vec4<f32>,
 };
 
@@ -35,6 +36,22 @@ struct MapGlobals {
 // (The channel is only a slot: the effector TINT is SIGHT_EFFECT.)
 @group(0) @binding(2) var t_sight: texture_2d<f32>;
 @group(0) @binding(3) var s_sight: sampler;
+// The pre-rendered map tiles (`map_texture_edges`): tile types,
+// orientation bytes (bits 4-6), each atlas cell shrunk to MASK_CELL²
+// (sRGB, 8 cells a row), and per type (x) row 0 = the texture's mean,
+// row 1 = the type's flat map colour.
+@group(0) @binding(4) var t_type: texture_2d<u32>;
+@group(0) @binding(5) var t_angle: texture_2d<u32>;
+@group(0) @binding(6) var t_mask: texture_2d<f32>;
+@group(0) @binding(7) var t_mask_mean: texture_2d<f32>;
+
+const MASK_CELL: i32 = 8;
+const MASK_CELLS_PER_ROW: i32 = 8;
+// The mask fades in between these tile sizes (screen px per tile): at
+// the default zooms a tile is a pixel or two and the map stays the
+// retail blocks.
+const MASK_FADE_FROM: f32 = 2.5;
+const MASK_FADE_TO: f32 = 4.0;
 
 struct VsOut {
     @builtin(position) clip: vec4<f32>,
@@ -53,6 +70,91 @@ fn vs_main(@builtin(vertex_index) vi: u32) -> VsOut {
     out.clip = vec4<f32>(mg.rect.xy + c * mg.rect.zw, 0.0, 1.0);
     out.uv = c;
     return out;
+}
+
+// ---- the pre-rendered map tiles (`map_texture_edges`, opt-in) --------
+//
+// Zoomed in, a retail map tile is a flat square of its type's colour
+// under its own shade step. Here each tile draws as its type's terrain
+// texture shrunk to MASK_CELL² (lib.rs map_edge_mask), oriented by the
+// angle bits exactly like terrain.wgsl so transition pieces join — a
+// terrain type looks the same wherever it sits, so no neighbour has to
+// be consulted for its colours. The texture's own colours ARE the map's
+// (measured within a few steps on every common type). The LIGHT is the
+// retail map's: a tile's shade = its baked map colour's luminance over
+// its type's flat map colour's, bilinearly interpolated between tile
+// centres (the map's smooth shading), so plains lose their shade steps.
+
+fn mask_texel(ty: i32, st: vec2<f32>) -> vec3<f32> {
+    // Bilinear inside the type's own cell (clamped — the next cell is
+    // another terrain type).
+    let cell = vec2<i32>(ty % MASK_CELLS_PER_ROW, ty / MASK_CELLS_PER_ROW) * MASK_CELL;
+    let t = st * f32(MASK_CELL) - vec2<f32>(0.5);
+    let i0 = vec2<i32>(floor(t));
+    let f = t - floor(t);
+    var acc = vec3<f32>(0.0);
+    for (var k = 0; k < 4; k = k + 1) {
+        let d = vec2<i32>(k & 1, k >> 1u);
+        let at = clamp(i0 + d, vec2<i32>(0), vec2<i32>(MASK_CELL - 1));
+        let w = select(1.0 - f.x, f.x, d.x == 1) * select(1.0 - f.y, f.y, d.y == 1);
+        acc += w * textureLoad(t_mask, cell + at, 0).rgb;
+    }
+    return acc;
+}
+
+fn wrap_tile(t: vec2<i32>) -> vec2<i32> {
+    let n = i32(mg.mode.w);
+    return vec2<i32>((t.x % n + n) % n, (t.y % n + n) % n);
+}
+
+fn luma(c: vec3<f32>) -> f32 {
+    return dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
+}
+
+// A tile's shade: its baked map colour's brightness over its type's
+// flat map colour's. A dot texel (alpha 0) or an untextured type lends
+// `fallback` instead.
+fn tile_shade(t: vec2<i32>, fallback: f32) -> f32 {
+    let c = textureLoad(t_map, t, 0);
+    let ty = i32(textureLoad(t_type, t, 0).r);
+    if c.a < 0.5 || ty >= i32(mg.fx.w) {
+        return fallback;
+    }
+    let base = textureLoad(t_mask_mean, vec2<i32>(ty, 1), 0).rgb;
+    return luma(c.rgb) / max(luma(base), 1e-4);
+}
+
+fn edge_mask(world: vec2<f32>, own: vec4<f32>) -> vec3<f32> {
+    let tile = map_tile(world);
+    let ty = i32(textureLoad(t_type, tile, 0).r);
+    // A baked entity dot keeps its whole tile; an untextured type has
+    // nothing to draw.
+    if own.a < 0.5 || ty >= i32(mg.fx.w) {
+        return own.rgb;
+    }
+    // The sub-tile point, oriented like terrain.wgsl's UVs.
+    let orient = (textureLoad(t_angle, tile, 0).r >> 4u) & 7u;
+    var st = fract(world);
+    if (orient & 1u) != 0u {
+        st.x = 1.0 - st.x;
+    }
+    if (orient & 2u) != 0u {
+        st.y = 1.0 - st.y;
+    }
+    if (orient & 4u) != 0u {
+        st = st.yx;
+    }
+    // The shade, bilinear between the four nearest tile centres.
+    let own_s = tile_shade(tile, 1.0);
+    let q = world - vec2<f32>(0.5);
+    let t0 = vec2<i32>(floor(q));
+    let f = q - floor(q);
+    let s00 = tile_shade(wrap_tile(t0), own_s);
+    let s10 = tile_shade(wrap_tile(t0 + vec2<i32>(1, 0)), own_s);
+    let s01 = tile_shade(wrap_tile(t0 + vec2<i32>(0, 1)), own_s);
+    let s11 = tile_shade(wrap_tile(t0 + vec2<i32>(1, 1)), own_s);
+    let s = mix(mix(s00, s10, f.x), mix(s01, s11, f.x), f.y);
+    return min(mask_texel(ty, st) * s, vec3<f32>(1.0));
 }
 
 // ---- the Beyond-Sight ripple (`map_beyond_sight_areas`, a deviation:
@@ -184,6 +286,15 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     // Nearest-texel fetch under the toroidal wrap.
     let texel = textureLoad(t_map, map_tile(world), 0);
     var rgb = texel.rgb;
+    // The pre-rendered tiles, faded in by the screen size of a tile (tiles per
+    // pixel from the uv derivative taken above the discard).
+    if mg.fx.w > 0.0 {
+        let tiles_per_px = pxw.x * select(1.0, aspect, aspect >= 1.0) * half;
+        let fade = smoothstep(MASK_FADE_FROM, MASK_FADE_TO, 1.0 / max(tiles_per_px, 1e-6));
+        if fade > 0.0 {
+            rgb = mix(rgb, edge_mask(world, texel), fade);
+        }
+    }
     // The Beyond-Sight ripple disturbs the terrain UNDER the baked
     // entity dots (alpha 0 marks a dot texel — the pass never outputs
     // it).
