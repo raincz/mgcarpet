@@ -277,6 +277,7 @@
       "grace_meter": false,
       "health_bars": false,
       "inputs": false,
+      "map_teleport_links": false,
       "map_trigger_areas": false
     },
     "enhancement": {

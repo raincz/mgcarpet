@@ -734,6 +734,11 @@ pub struct RenderDebug {
     /// reveals trigger areas — this is a sanctioned deviation, and the
     /// event-system debugging instrument.
     pub map_trigger_areas: bool,
+    /// A thin red arrow on the overhead map from every live teleporter
+    /// to where it sends you. The original never shows teleporter
+    /// destinations — a level-scouting / event-debugging instrument
+    /// for levels whose teleporter networks get confusing. DEFAULT OFF.
+    pub map_teleport_links: bool,
     /// The spawn-grace shimmer: a thin bottom-center strip draining
     /// with the respawn invulnerability window. Retail shows NOTHING
     /// for grace, so this is a debug cue and defaults OFF (faithful: no

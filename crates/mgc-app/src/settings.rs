@@ -1371,6 +1371,21 @@ pub fn registry() -> Vec<Spec> {
         Spec {
             domain: Render,
             group: "render · debug",
+            label: "map_teleport_links",
+            class: Debug,
+            key: None,
+            cli: Some("--map-teleports"),
+            cfg_path: "render.debug.map_teleport_links",
+            read: toggle!(c => render.debug.map_teleport_links),
+            desc: "Draw a red arrow on the map from every teleporter to where it sends you.",
+            ctl: Ctl::Toggle {
+                set: |c, v| c.render.debug.map_teleport_links = v,
+                descs: ["Teleporters unmarked", "Teleporter destinations shown"],
+            },
+        },
+        Spec {
+            domain: Render,
+            group: "render · debug",
             label: "grace_meter",
             class: Debug,
             key: None,

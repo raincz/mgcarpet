@@ -50,6 +50,7 @@ pub const PINS: &[(&str, Pin)] = &[
     ("render.debug.health_bars", Pin::Fair),
     ("render.debug.autoaim_hints", Pin::Fair),
     ("render.debug.map_trigger_areas", Pin::Fair),
+    ("render.debug.map_teleport_links", Pin::Fair),
 ];
 
 /// The pins whose session value is the HOST's choice; every other pin

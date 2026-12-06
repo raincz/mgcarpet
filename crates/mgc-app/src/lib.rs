@@ -931,6 +931,27 @@ fn map_areas(world: &mgc_sim::engine::world::World) -> Vec<mgc_render::MapArea> 
         .collect()
 }
 
+/// The teleporter-link debug arrows (`render.debug.map_teleport_links`):
+/// one thin red arrow per live teleporter, pad → destination. Empty
+/// with the option off.
+fn map_teleport_arrows(
+    world: &mgc_sim::engine::world::World,
+    cfg: &config::Config,
+) -> Vec<mgc_render::MapArrow> {
+    if !cfg.render.debug.map_teleport_links {
+        return Vec::new();
+    }
+    world
+        .portal_links()
+        .into_iter()
+        .map(|(from, to)| mgc_render::MapArrow {
+            from,
+            to,
+            color: [1.0, 0.12, 0.12, 0.9],
+        })
+        .collect()
+}
+
 /// The trigger areas Beyond Sight reveals on the map surfaces
 /// (`render.enhancement.map_beyond_sight_areas`): the sim's fly-into
 /// volumes and their trap / effector verdict, for the renderer's
@@ -3790,6 +3811,17 @@ impl App {
             }
             // The map texture recompose is tick-throttled and the menu
             // opens paused — recompose explicitly so the toggle shows.
+            "render.debug.map_teleport_links" => {
+                if let (Some(sess), Some(r)) = (self.session.as_deref(), &mut self.renderer) {
+                    r.set_map_arrows(
+                        sess.sim
+                            .world
+                            .as_ref()
+                            .map(|w| map_teleport_arrows(w, &self.cfg))
+                            .unwrap_or_default(),
+                    );
+                }
+            }
             "render.debug.map_trigger_areas"
             | "render.enhancement.map_owned_buildings"
             | "render.enhancement.map_marker_icons"
@@ -6356,6 +6388,7 @@ impl App {
             ..
         } = sess;
         let Some(w) = &mut sim.world else { return };
+        let teleport_arrows = map_teleport_arrows(w, &self.cfg);
         // MC2: the sim's book owns the selected tier. `spell_levels` is
         // a read-only MIRROR of `Mc2Spellbook::sel`, refreshed here —
         // before any early return below — so the two can never be seen
@@ -6610,6 +6643,7 @@ impl App {
             // surface px under rotation/zoom). Frontend screens never
             // reach here — the teardown clears these layers.
             r.set_map_stamps(level.map_stamps.clone());
+            r.set_map_arrows(teleport_arrows);
             r.set_map_path(self.castle_pos.map(|(cx, cz)| mgc_render::MapPath {
                 from: (sim.flyer[local_hx()].x, sim.flyer[local_hx()].z),
                 to: (cx, cz),
@@ -11689,6 +11723,8 @@ struct Args {
     hotbar: Option<bool>,
     /// CLI override of `render.debug.map_trigger_areas`.
     map_triggers: Option<bool>,
+    /// CLI override of `render.debug.map_teleport_links`.
+    map_teleports: Option<bool>,
     /// CLI override of `render.debug.health_bars`.
     health_bars: Option<bool>,
     /// CLI override of `render.preference.crosshair` (the gameplay
@@ -11847,6 +11883,7 @@ fn parse_args() -> Result<Args, String> {
     let mut segment_order = None;
     let mut hotbar = None;
     let mut map_triggers = None;
+    let mut map_teleports = None;
     let mut health_bars = None;
     let mut crosshair = None;
     let mut dev_spells = None;
@@ -12086,6 +12123,8 @@ fn parse_args() -> Result<Args, String> {
             "--no-hotbar" => hotbar = Some(false),
             "--map-triggers" => map_triggers = Some(true),
             "--no-map-triggers" => map_triggers = Some(false),
+            "--map-teleports" => map_teleports = Some(true),
+            "--no-map-teleports" => map_teleports = Some(false),
             "--health-bars" => health_bars = Some(true),
             "--no-health-bars" => health_bars = Some(false),
             "--crosshair" => crosshair = Some(true),
@@ -12318,6 +12357,7 @@ fn parse_args() -> Result<Args, String> {
         segment_order,
         hotbar,
         map_triggers,
+        map_teleports,
         health_bars,
         crosshair,
         dev_spells,
@@ -13843,12 +13883,13 @@ pub fn game_main(event_loop: Option<EventLoop<()>>) -> std::process::ExitCode {
         cfg.render.debug.health_bars = true;
         cfg.render.debug.autoaim_hints = true;
         cfg.render.debug.map_trigger_areas = true;
+        cfg.render.debug.map_teleport_links = true;
         cfg.render.debug.grace_meter = true;
         cfg.render.debug.fps = true;
         cfg.render.debug.coords = true;
         println!(
             "dev-mode: expose_jar_spells + health_bars + autoaim_hints + map_trigger_areas + \
-             grace_meter + fps + coords on (one run)"
+             map_teleport_links + grace_meter + fps + coords on (one run)"
         );
     }
     let en = &mut cfg.render.enhancement;
@@ -13870,6 +13911,9 @@ pub fn game_main(event_loop: Option<EventLoop<()>>) -> std::process::ExitCode {
     let de = &mut cfg.render.debug;
     if let Some(v) = args.map_triggers {
         de.map_trigger_areas = v;
+    }
+    if let Some(v) = args.map_teleports {
+        de.map_teleport_links = v;
     }
     if let Some(v) = args.health_bars {
         de.health_bars = v;

@@ -26043,6 +26043,26 @@ impl World {
         }
     }
 
+    /// Every live teleporter and where it sends you, for the map's
+    /// teleporter-link debug arrows: (pad, destination) in tile units.
+    /// Both games' pads are the (10,34) vortex at state 36 and read the
+    /// destination off their own `dest_x`/`dest_y` (MC1 `portal_tick`,
+    /// MC2 `mc2_portal_tick`); a pad that has collapsed (`0x400`) is
+    /// skipped. Read-only.
+    pub fn portal_links(&self) -> Vec<((f32, f32), (f32, f32))> {
+        self.g
+            .ent
+            .iter()
+            .filter(|e| e.class64 == 10 && e.tick70 == 36 && e.flags & 0x400 == 0)
+            .map(|e| {
+                (
+                    (e.x as f32 / 256.0, e.y as f32 / 256.0),
+                    (e.dest_x as f32 / 256.0, e.dest_y as f32 / 256.0),
+                )
+            })
+            .collect()
+    }
+
     /// Live gameplay volumes (trigger AABBs, portals) for the map
     /// debug/enhancement overlay: position + radius in tile units.
     pub fn active_volumes(&self) -> Vec<ActiveVolume> {

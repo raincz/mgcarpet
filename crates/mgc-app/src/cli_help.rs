@@ -205,6 +205,10 @@ const SECTIONS: &[Section] = &[
                 "render.debug.map_trigger_areas",
             ),
             setting(
+                "--map-teleports, --no-map-teleports",
+                "render.debug.map_teleport_links",
+            ),
+            setting(
                 "--grace-meter, --no-grace-meter",
                 "render.debug.grace_meter",
             ),

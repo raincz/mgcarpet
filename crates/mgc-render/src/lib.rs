@@ -332,6 +332,18 @@ pub struct MapPath {
     pub phase: u8,
 }
 
+/// A thin straight arrow on the map surfaces, `from` → `to` in tile
+/// units (the teleporter-link debug overlay: pad → destination).
+/// Drawn screen-space like the guide path, so it stays one pixel-run
+/// thin and upright under rotation and zoom; the shaft takes the short
+/// way round the 256-tile torus. Direct RGBA ink (non-faithful layer).
+#[derive(Debug, Clone, Copy)]
+pub struct MapArrow {
+    pub from: (f32, f32),
+    pub to: (f32, f32),
+    pub color: [f32; 4],
+}
+
 /// One target of the current MC2 objective, for the non-optional
 /// objective-guide overlay (retail cannot disable it). Drawn
 /// screen-space over whichever map surface is active — a blinking red
@@ -771,6 +783,99 @@ fn project_guide_path(
             tint: ANT_INK,
         });
         t += step;
+    }
+    quads
+}
+
+/// [`MapArrow`]s on one map surface, as screen-space dot runs (one
+/// surface pixel thick, `scale`-sized): the shaft from `from` to `to`
+/// plus a two-stroke head at `to`. Same projection as the guide path;
+/// the tail is placed at its nearest image to the camera and the head
+/// rides the SHORTEST world delta from it, so a link across the map
+/// seam draws as one short arrow rather than splitting. Dots off the
+/// surface (square pane or radar disc) are skipped, not stopped at —
+/// a link may leave the surface and come back.
+#[allow(clippy::too_many_arguments)]
+fn project_map_arrows(
+    arrows: &[MapArrow],
+    cx: f32,
+    cy: f32,
+    half_x: f32,
+    half_y: f32,
+    px: f32,
+    pz: f32,
+    yaw: f32,
+    zoom: f32,
+    round: bool,
+    aspect: f32,
+    scale: f32,
+) -> Vec<UiQuad> {
+    let half_tiles = zoom * 0.5;
+    let tiles = MAP_TILES as f32;
+    let wrap = |d: f32| (d + tiles * 0.5).rem_euclid(tiles) - tiles * 0.5;
+    let (s, c) = yaw.sin_cos();
+    // A world-space delta (tiles) → a surface-pixel delta.
+    let to_px = |dx: f32, dz: f32| -> (f32, f32) {
+        let ox = dx * c + dz * s;
+        let oy = dx * s - dz * c;
+        let mut nx = ox / half_tiles;
+        let mut ny = -oy / half_tiles;
+        if aspect >= 1.0 {
+            nx /= aspect;
+        } else {
+            ny *= aspect;
+        }
+        (nx * half_x, ny * half_y)
+    };
+    let on_surface = |x: f32, y: f32| {
+        let (nx, ny) = ((x - cx) / half_x, (y - cy) / half_y);
+        if round {
+            nx * nx + ny * ny <= 1.0
+        } else {
+            nx.abs() <= 1.0 && ny.abs() <= 1.0
+        }
+    };
+    let dot = scale.max(1.0);
+    let mut quads = Vec::new();
+    let run = |quads: &mut Vec<UiQuad>, a: (f32, f32), b: (f32, f32), ink: [f32; 4]| {
+        let (rx, ry) = (b.0 - a.0, b.1 - a.1);
+        let steps = (rx.hypot(ry) / dot).ceil().max(1.0) as i32;
+        for i in 0..=steps {
+            let f = i as f32 / steps as f32;
+            let (x, y) = (a.0 + rx * f, a.1 + ry * f);
+            if on_surface(x, y) {
+                quads.push(UiQuad {
+                    rect: [x - dot * 0.5, y - dot * 0.5, dot, dot],
+                    uv: [0.0, 0.0, 0.0, 0.0], // solid quad (uv.z == 0)
+                    tint: ink,
+                });
+            }
+        }
+    };
+    for a in arrows {
+        let (fx, fy) = to_px(wrap(a.from.0 - px), wrap(a.from.1 - pz));
+        let tail = (cx + fx, cy + fy);
+        let (dx, dy) = to_px(wrap(a.to.0 - a.from.0), wrap(a.to.1 - a.from.1));
+        let head = (tail.0 + dx, tail.1 + dy);
+        let len = dx.hypot(dy);
+        if len < 2.0 * dot {
+            continue; // a pad onto itself: nothing to point along
+        }
+        run(&mut quads, tail, head, a.color);
+        // The head: two strokes back from the tip at ±25°, ~6 surface
+        // px long (shorter on a stubby link).
+        let (ux, uy) = (dx / len, dy / len);
+        let barb = (6.0 * scale).min(len * 0.4);
+        let (sn, cs) = 25f32.to_radians().sin_cos();
+        for side in [-1.0f32, 1.0] {
+            let (bx, by) = (-ux * cs - side * uy * sn, -uy * cs + side * ux * sn);
+            run(
+                &mut quads,
+                head,
+                (head.0 + bx * barb, head.1 + by * barb),
+                a.color,
+            );
+        }
     }
     quads
 }
@@ -2286,6 +2391,7 @@ pub struct Renderer {
     /// The marching-ants guide path (player → castle), projected onto
     /// the active map surface each frame in 4-surface-px steps.
     map_path: Option<MapPath>,
+    map_arrows: Vec<MapArrow>,
     /// The MC2 objective-guide targets (blinking marks + steer arrow),
     /// projected onto the active map surface each frame. Empty off-MC2
     /// or when the current objective has nothing spatial to point at.
@@ -3951,6 +4057,7 @@ impl Renderer {
             marker_halo: false,
             screen_dots: Vec::new(),
             map_path: None,
+            map_arrows: Vec::new(),
             objective_marks: Vec::new(),
             objective_tick: 0,
             ui_atlas_size: (1, 1),
@@ -4551,6 +4658,7 @@ impl Renderer {
         self.screen_dots = Vec::new();
         self.map_stamps = Vec::new();
         self.map_path = None;
+        self.map_arrows = Vec::new();
         self.objective_marks = Vec::new();
         self.objective_tick = 0;
         self.map_view = false;
@@ -5556,6 +5664,12 @@ impl Renderer {
     /// surface pixels (see [`project_guide_path`]); None = no path.
     pub fn set_map_path(&mut self, path: Option<MapPath>) {
         self.map_path = path;
+    }
+
+    /// Set the map arrows ([`MapArrow`]; empty draws nothing), drawn
+    /// screen-space over whichever map surface is up.
+    pub fn set_map_arrows(&mut self, arrows: Vec<MapArrow>) {
+        self.map_arrows = arrows;
     }
 
     /// Set the MC2 objective-guide targets + the current sim `tick`
@@ -6734,6 +6848,22 @@ impl Renderer {
                 if let Some(path) = &self.map_path {
                     stamp_quads.extend(project_guide_path(
                         path, cx, cy, hx, hy, cam.x, cam.z, cam.yaw, zoom, round, aspect, scale,
+                    ));
+                }
+                if !self.map_arrows.is_empty() {
+                    stamp_quads.extend(project_map_arrows(
+                        &self.map_arrows,
+                        cx,
+                        cy,
+                        hx,
+                        hy,
+                        cam.x,
+                        cam.z,
+                        cam.yaw,
+                        zoom,
+                        round,
+                        aspect,
+                        scale,
                     ));
                 }
                 if !self.objective_marks.is_empty() {
@@ -8650,5 +8780,50 @@ mod tests {
                 .chunks(6)
                 .all(|t| tile_of(t[0]).0 < 236)
         );
+    }
+
+    /// A teleporter link draws as one short arrow, shaft + head, even
+    /// when pad and destination straddle the 256-tile seam: the head
+    /// rides the SHORTEST world delta from the tail, never a map-wide
+    /// line the other way round.
+    #[test]
+    fn a_map_arrow_takes_the_short_way_across_the_seam() {
+        let red = [1.0, 0.0, 0.0, 1.0];
+        // Camera at the seam, north-up (yaw 0), 64-tile pane on a
+        // 512 px square surface centred at (256, 256): 8 px per tile.
+        let arrows = [MapArrow {
+            from: (254.0, 128.0),
+            to: (2.0, 128.0), // 4 tiles east across the seam
+            color: red,
+        }];
+        let q = project_map_arrows(
+            &arrows, 256.0, 256.0, 256.0, 256.0, 0.0, 128.0, 0.0, 64.0, false, 1.0, 1.0,
+        );
+        assert!(!q.is_empty(), "the arrow draws");
+        let xs: Vec<f32> = q.iter().map(|u| u.rect[0]).collect();
+        let span = xs.iter().cloned().fold(f32::MIN, f32::max)
+            - xs.iter().cloned().fold(f32::MAX, f32::min);
+        assert!(span < 40.0, "4 tiles = 32 px, not a map-wide line: {span}");
+        assert!(q.iter().all(|u| u.tint == red));
+        // A pad onto its own tile draws nothing.
+        let none = project_map_arrows(
+            &[MapArrow {
+                from: (10.0, 10.0),
+                to: (10.0, 10.0),
+                color: red,
+            }],
+            256.0,
+            256.0,
+            256.0,
+            256.0,
+            10.0,
+            10.0,
+            0.0,
+            64.0,
+            false,
+            1.0,
+            1.0,
+        );
+        assert!(none.is_empty());
     }
 }
