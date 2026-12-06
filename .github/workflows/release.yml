@@ -56,9 +56,9 @@ jobs:
         with:
           targets: ${{ matrix.target }}${{ matrix.extra_target && format(',{0}', matrix.extra_target) || '' }}
       - uses: Swatinem/rust-cache@v2
-      - name: Linux build dependencies (ALSA headers for cpal)
+      - name: Linux build dependencies (ALSA headers for cpal, udev for gilrs)
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libasound2-dev pkg-config
+        run: sudo apt-get update && sudo apt-get install -y libasound2-dev libudev-dev pkg-config
       - name: Build
         run: cargo build --release --target ${{ matrix.target }} -p mgc-app -p mgc-import
       - name: Build (second Apple architecture)

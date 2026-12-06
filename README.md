@@ -245,8 +245,9 @@ cargo test --workspace
 ```
 
 Rust 1.88+ (edition 2024). Linux needs the ALSA headers for audio
-(`libasound2-dev` on Debian/Ubuntu, `alsa-lib` headers elsewhere);
-Windows and macOS need no system dependencies.
+and the udev headers for gamepads (`libasound2-dev libudev-dev` on
+Debian/Ubuntu, `alsa-lib` and `systemd-libs`/`eudev` headers
+elsewhere); Windows and macOS need no system dependencies.
 
 ## Game data
 

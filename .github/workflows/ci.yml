@@ -24,9 +24,9 @@ jobs:
       # so local is the thing being matched, not the thing being pinned.
       - uses: dtolnay/rust-toolchain@1.96.1
       - uses: Swatinem/rust-cache@v2
-      - name: Linux build dependencies (ALSA headers for cpal)
+      - name: Linux build dependencies (ALSA headers for cpal, udev for gilrs)
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libasound2-dev pkg-config
+        run: sudo apt-get update && sudo apt-get install -y libasound2-dev libudev-dev pkg-config
       - name: Build
         run: cargo build --workspace --all-targets
       - name: Test
