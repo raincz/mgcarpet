@@ -2096,6 +2096,24 @@ fn shrink_portal(set: &mut [Billboard], portal: (f32, f32, f32), k: f32) {
     }
 }
 
+/// The first-person render camera, resolved out of the terrain
+/// ([`camera::clear_eye`]). Both samplers are `&self` reads on the live
+/// world, so a graded replay cannot be perturbed; the ceiling is the
+/// RAW cave roof (`player_cave_ceiling` has retail's 1.5-tile carpet
+/// clearance taken off — the eye may legitimately sit above that).
+fn first_person_render_eye(eye: &CameraView, sim: &Simulation) -> CameraView {
+    let ground = |x: f32, z: f32| sim.ground_height(x, z);
+    let ceiling = |x: f32, z: f32| {
+        sim.world.as_ref().and_then(|w| {
+            let xe = (x.rem_euclid(256.0) * 256.0) as u16;
+            let ye = (z.rem_euclid(256.0) * 256.0) as u16;
+            w.player_cave_ceiling(xe, ye)
+                .map(|c| (c as f32 + 384.0) / 256.0)
+        })
+    };
+    camera::clear_eye(eye, &ground, &ceiling)
+}
+
 /// `--thirdperson`: the render camera for a replay watched from
 /// behind — the CHASE view (`camera::ChaseCam` does the lag, the
 /// framing and the terrain resolve, stepped by this frame's `dt`).
@@ -9024,11 +9042,18 @@ impl App {
             self.chase.bank(bank, dt);
             let boom = third_person_camera(&mut self.chase, &eye, carpet_y, &sess.sim, aspect, dt);
             match float {
-                Some(t) => camera::blend_view(&eye, &boom, t / FANCY_EXIT_FLOAT),
+                Some(t) => camera::blend_view(
+                    &first_person_render_eye(&eye, &sess.sim),
+                    &boom,
+                    t / FANCY_EXIT_FLOAT,
+                ),
                 None => boom,
             }
         } else {
-            eye
+            // The picture's eye keeps out of the terrain (a risen
+            // floor, a corpse under a volcano); `eye` itself stays the
+            // true viewpoint for the aim ray and the overlays.
+            first_person_render_eye(&eye, &sess.sim)
         };
         // The overlay fog wall: terrain fully occludes at
         // 0.95·fog_distance (see terrain.wgsl fog_amount);

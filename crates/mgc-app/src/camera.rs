@@ -282,6 +282,61 @@ pub fn motion_bank(prev: (f32, f32, f32), cur: (f32, f32, f32), tick_dt: f32) ->
     mgc_sim::enhanced_bank_drift(turn_rate, fwd_speed, lat_speed)
 }
 
+/// Clearance the first-person RENDER eye keeps from the drawn floor
+/// and cave ceiling, in tiles. Three near planes (0.05) — enough that
+/// the frustum's near corners stay out of the surface.
+pub const EYE_CLEARANCE: f32 = 0.15;
+
+/// The footprint the eye clamp samples around the eye, in tiles: the
+/// centre plus four points this far out. Wider than the near plane's
+/// half-extent (~0.07 at the widest fov), so a slope rising under one
+/// side of the frustum is caught too.
+const EYE_PROBE: f32 = 0.15;
+
+/// The first-person RENDER eye, kept out of the terrain — a view-only
+/// resolve, never the aim ray or anything the sim reads.
+///
+/// The eye rides half a tile over the carpet (`mgc_sim::EYE_LIFT`),
+/// which in ordinary flight clears the floor by far more than
+/// [`EYE_CLEARANCE`], so this does nothing there (nor on any slope
+/// gentler than ~2.3 tiles of rise per tile). It bites when the
+/// terrain moves faster than the carpet: a volcano or a rising castle
+/// course lifts the ground through the carpet before the mover pushes
+/// it out (the eye also lags half a tick under smooth motion), and a
+/// corpse never moves at all. The eye pops to the new surface rather
+/// than peeking under it.
+///
+/// `ground` is the sim's triangle-exact floor; `ceiling` the RAW cave
+/// ceiling (`None` off-cave). Floor last: in a crevice thinner than
+/// two clearances the floor wins, as in the boom resolve.
+pub fn clear_eye(
+    eye: &mgc_render::CameraView,
+    ground: &dyn Fn(f32, f32) -> f32,
+    ceiling: &dyn Fn(f32, f32) -> Option<f32>,
+) -> mgc_render::CameraView {
+    let probes = [
+        (0.0, 0.0),
+        (EYE_PROBE, 0.0),
+        (-EYE_PROBE, 0.0),
+        (0.0, EYE_PROBE),
+        (0.0, -EYE_PROBE),
+    ];
+    let mut y = eye.y;
+    let lowest_ceiling = probes
+        .iter()
+        .filter_map(|&(dx, dz)| ceiling(wrap(eye.x + dx), wrap(eye.z + dz)))
+        .reduce(f32::min);
+    if let Some(c) = lowest_ceiling {
+        y = y.min(c - EYE_CLEARANCE);
+    }
+    let highest_floor = probes
+        .iter()
+        .map(|&(dx, dz)| ground(wrap(eye.x + dx), wrap(eye.z + dz)))
+        .fold(f32::NEG_INFINITY, f32::max);
+    y = y.max(highest_floor + EYE_CLEARANCE);
+    mgc_render::CameraView { y, ..*eye }
+}
+
 /// The filmed MC2 exit's float-out: the view `k` (0..1, clamped) of
 /// the way from the first-person `eye` to the chase `boom`, eased at
 /// both ends. Positions take the short way round the torus, angles
@@ -657,5 +712,56 @@ mod tests {
         let mid = blend_view(&eye, &boom, 0.5);
         assert!((mid.x - 0.5).abs() < 1e-3, "x {}", mid.x);
         assert!(mid.yaw.abs() > 3.0, "yaw {}", mid.yaw);
+    }
+
+    fn fp_eye(y: f32) -> mgc_render::CameraView {
+        mgc_render::CameraView {
+            x: 100.0,
+            y,
+            z: 100.0,
+            yaw: 0.0,
+            pitch: 0.0,
+            roll: 0.0,
+            fov_y: FOV,
+        }
+    }
+
+    /// Ordinary flight: a carpet landed on flat ground puts the eye
+    /// half a tile up — the clamp leaves it exactly where it was.
+    #[test]
+    fn the_eye_clamp_leaves_ordinary_flight_alone() {
+        let e = fp_eye(4.0 + mgc_sim::EYE_LIFT);
+        assert_eq!(clear_eye(&e, &flat(4.0), &open).y, e.y);
+        // A cave with room to spare: untouched too.
+        assert_eq!(clear_eye(&e, &flat(4.0), &|_, _| Some(8.0)).y, e.y);
+    }
+
+    /// The volcano / rising-castle case: the floor jumped above the
+    /// eye. The view pops onto the new surface instead of under it.
+    #[test]
+    fn an_eye_under_risen_terrain_pops_above_it() {
+        let e = fp_eye(4.5);
+        let y = clear_eye(&e, &flat(7.0), &open).y;
+        assert!((y - (7.0 + EYE_CLEARANCE)).abs() < 1e-5, "{y}");
+    }
+
+    /// A ridge rising just beside the eye counts too — the near plane
+    /// would clip into it otherwise.
+    #[test]
+    fn a_floor_beside_the_eye_lifts_it() {
+        let e = fp_eye(4.5);
+        let ridge = |x: f32, _z: f32| if x > 100.1 { 4.6 } else { 4.0 };
+        assert!(clear_eye(&e, &ridge, &open).y >= 4.6 + EYE_CLEARANCE - 1e-5);
+    }
+
+    /// A cave ceiling that came down onto the eye pushes it down; a
+    /// crevice too thin for both clearances keeps the floor's.
+    #[test]
+    fn a_low_ceiling_caps_the_eye_and_the_floor_wins_a_crevice() {
+        let e = fp_eye(4.5);
+        let y = clear_eye(&e, &flat(2.0), &|_, _| Some(4.4)).y;
+        assert!((y - (4.4 - EYE_CLEARANCE)).abs() < 1e-5, "{y}");
+        let y = clear_eye(&e, &flat(4.3), &|_, _| Some(4.4)).y;
+        assert!((y - (4.3 + EYE_CLEARANCE)).abs() < 1e-5, "{y}");
     }
 }
