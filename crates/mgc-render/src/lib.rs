@@ -105,8 +105,8 @@ pub struct MapDot {
     /// — creatures, wizards, mana balls, dwelling flags, spell jars —
     /// not the scenery (trees, portals) or the civilians, which the
     /// player ruled should carry none. `Some(palette index)` = the
-    /// ring's REFERENCE colour, whose complement ([`halo_color`]) is
-    /// the ink; for a BLINKING dot that is the steady PRIMARY (the
+    /// ring's REFERENCE colour, which with the ground under it picks
+    /// the ink ([`halo_ink`]); for a BLINKING dot that is the steady PRIMARY (the
     /// team colour), never the off-phase shade, so the ring holds
     /// still while the dot blinks. `None` = no ring.
     pub halo: Option<u8>,
@@ -145,20 +145,103 @@ pub fn halo_color(c: [f32; 3]) -> [f32; 3] {
     if lum > 0.5 { [0.0; 3] } else { [1.0; 3] }
 }
 
-/// [`halo_color`] of an 8-bit palette colour as a linear-space UI tint
-/// with the given alpha.
-fn halo_tint(c: &[u8], alpha: f32) -> [f32; 4] {
-    let ink = halo_color([
-        c[0] as f32 / 255.0,
-        c[1] as f32 / 255.0,
-        c[2] as f32 / 255.0,
-    ]);
+/// sRGB (0..1) → OKLab, the perceptual space the halo ink is scored in
+/// (Björn Ottosson's matrices).
+fn oklab(c: [f32; 3]) -> [f32; 3] {
+    let [r, g, b] = c.map(srgb_to_linear);
+    let l = (0.412_221_46 * r + 0.536_332_55 * g + 0.051_445_995 * b).cbrt();
+    let m = (0.211_903_5 * r + 0.680_699_5 * g + 0.107_396_96 * b).cbrt();
+    let s = (0.088_302_46 * r + 0.281_718_85 * g + 0.629_978_7 * b).cbrt();
+    [
+        0.210_454_26 * l + 0.793_617_8 * m - 0.004_072_047 * s,
+        1.977_998_5 * l - 2.428_592_2 * m + 0.450_593_7 * s,
+        0.025_904_037 * l + 0.782_771_77 * m - 0.808_675_77 * s,
+    ]
+}
+
+/// The grey levels (sRGB) the ground-aware halo picks from: nine,
+/// evenly from black up to [`HALO_GREY_MAX`].
+const HALO_GREYS: usize = 9;
+
+/// The lightest halo grey. Pure white is off the ladder (player ruling
+/// 2026-12-06: the grey rings "look sensible", the pure-white one is
+/// "extremely sharp to the point where it feels off"); the nine levels
+/// spread over black..this instead.
+const HALO_GREY_MAX: f32 = 0.875;
+
+/// How strongly a WHITE ring is dimmed against a black one: the ring's
+/// alpha is scaled by `1 − (1 − WHITE_HALO_WEIGHT) · grey`, so pure
+/// white draws at this fraction of the alpha black gets. A bright line
+/// on a dark ground reads THICKER than the same dark line on a light
+/// one (irradiation — the player saw it 2026-12-06); with no sub-pixel
+/// ring under the nearest-sampled UI pass, fainter IS thinner.
+/// Player-tunable.
+pub const WHITE_HALO_WEIGHT: f32 = 0.75;
+
+/// The ground-aware halo ink (player design 2026-12-06): the grey
+/// (black..[`HALO_GREY_MAX`]) that is as far as possible from BOTH the
+/// ground under the marker
+/// and the marker itself — it maximises the SMALLER of the two OKLab
+/// distances. A dark marker on dark ground gets white, a light one on
+/// light ground black, and a marker that already stands out from its
+/// ground (light on dark) gets a quiet mid-grey that separates the two
+/// without shouting. Ties go to the larger total distance, then the
+/// darker grey (white reads heavier, [`WHITE_HALO_WEIGHT`]). Returns
+/// the sRGB ink. `marker` is the ring's REFERENCE colour — the steady
+/// primary of a blinking dot — so a blink never moves the ring.
+pub fn halo_ink(ground: [f32; 3], marker: [f32; 3]) -> [f32; 3] {
+    let (g, m) = (oklab(ground), oklab(marker));
+    let dist = |a: [f32; 3], b: [f32; 3]| {
+        ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt()
+    };
+    let mut best = ([0.0f32; 3], f32::MIN, f32::MIN);
+    for i in 0..HALO_GREYS {
+        let v = HALO_GREY_MAX * i as f32 / (HALO_GREYS - 1) as f32;
+        let ink = oklab([v; 3]);
+        let (dg, dm) = (dist(ink, g), dist(ink, m));
+        let (worst, sum) = (dg.min(dm), dg + dm);
+        if worst > best.1 + 1e-4 || ((worst - best.1).abs() <= 1e-4 && sum > best.2 + 1e-4) {
+            best = ([v; 3], worst, sum);
+        }
+    }
+    best.0
+}
+
+/// A halo ink (sRGB grey) as a linear UI tint at `alpha`, white
+/// dimmed by [`WHITE_HALO_WEIGHT`].
+fn halo_ink_tint(ink: [f32; 3], alpha: f32) -> [f32; 4] {
+    let a = alpha * (1.0 - (1.0 - WHITE_HALO_WEIGHT) * ink[0]);
     [
         srgb_to_linear(ink[0]),
         srgb_to_linear(ink[1]),
         srgb_to_linear(ink[2]),
-        alpha,
+        a,
     ]
+}
+
+/// The map's per-tile GROUND colour (sRGB 0..1) for the halo ink: the
+/// composed map texture (terrain + area overlay; the halo's dots are
+/// never baked into it), each tile the mean of its 3×3 toroidal
+/// neighbourhood so a marker on a speckled ground or a shoreline gets a
+/// settled reading.
+fn map_ground_colours(rgba: &[u8]) -> Vec<[f32; 3]> {
+    let n = MAP_TILES;
+    let mut out = vec![[0.0f32; 3]; n * n];
+    for z in 0..n {
+        for x in 0..n {
+            let mut acc = [0.0f32; 3];
+            for dz in [n - 1, 0, 1] {
+                for dx in [n - 1, 0, 1] {
+                    let i = (((z + dz) % n) * n + (x + dx) % n) * 4;
+                    for k in 0..3 {
+                        acc[k] += rgba[i + k] as f32;
+                    }
+                }
+            }
+            out[z * n + x] = acc.map(|v| v / (9.0 * 255.0));
+        }
+    }
+    out
 }
 
 /// A [`MapDot`] lifted out of the map-texture bake for screen-space
@@ -172,7 +255,7 @@ struct ScreenDot {
     size: f32,
     tint: [f32; 4],
     /// The ring's linear-space tint (from the reference colour at the
-    /// dot alpha, [`halo_tint`]); `None` = no ring.
+    /// dot alpha, [`halo_ink`] + [`halo_ink_tint`]); `None` = no ring.
     ink: Option<[f32; 4]>,
 }
 
@@ -294,7 +377,8 @@ pub struct MapStamp {
 }
 
 /// A marker's halo request: the marker's own mean colour (sRGB 0..1 —
-/// it picks the ink, [`halo_color`]) and the ring's alpha.
+/// with the ground under it, it picks the ink, [`halo_ink`]) and the
+/// ring's alpha.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MarkerHalo {
     pub color: [f32; 3],
@@ -522,6 +606,7 @@ fn clip_quad_to(rect: [f32; 4], uv: [f32; 4], bounds: [f32; 4]) -> Option<([f32;
 #[allow(clippy::too_many_arguments)]
 fn project_map_stamps(
     stamps: &[MapStamp],
+    ink_of: &dyn Fn(&MapStamp, &MarkerHalo) -> [f32; 3],
     cx: f32,
     cy: f32,
     half_x: f32,
@@ -544,17 +629,10 @@ fn project_map_stamps(
     let bounds = [cx - half_x, cy - half_y, half_x * 2.0, half_y * 2.0];
     let mut quads = Vec::new();
     for st in stamps {
-        // The halo ink from the glyph's mean colour ([`halo_color`]),
-        // linearised for the UI pass.
-        let halo = st.halo.map(|h| {
-            let ink = halo_color(h.color);
-            [
-                srgb_to_linear(ink[0]),
-                srgb_to_linear(ink[1]),
-                srgb_to_linear(ink[2]),
-                h.alpha,
-            ]
-        });
+        // The halo ink: `ink_of` resolves it (the renderer reads the
+        // ground under the stamp, [`halo_ink`]); linearised, white
+        // dimmed ([`halo_ink_tint`]).
+        let halo = st.halo.map(|h| halo_ink_tint(ink_of(st, &h), h.alpha));
         // Base image in [0, tiles); the −tiles sibling per axis covers
         // every offset a ≤full-world (stretched ≤~1.42×half) pane can
         // show. (The map screen's √2 zoom-out CAN reach farther on a
@@ -682,18 +760,29 @@ fn project_map_dots(
                 }
                 let scx = cx + nx * half_x;
                 let scy = cy + ny * half_y;
-                let side = d.size * dot_px;
+                // ⭐ PIXEL-SNAPPED (player 2026-12-06): a dot with a
+                // fractional size or origin rasterises to a square OR
+                // a one-pixel-off rectangle depending on where it
+                // falls. The side rounds to whole pixels (at least
+                // one) and the corner to the pixel grid, so every dot
+                // of a size is the same square wherever it sits —
+                // drifting by at most half a pixel. (Edge-coverage
+                // anti-aliasing would keep the exact position but
+                // blur a 2-3 px dot into a smudge.)
+                let side = (d.size * dot_px).round().max(1.0);
+                let (x0, y0) = ((scx - side * 0.5).round(), (scy - side * 0.5).round());
                 // The self-contrast halo: one faint ring `halo_px` wide
                 // (one pixel at marker scale 1), a solid quad
-                // alpha-blended under the dot.
+                // alpha-blended under the dot, on the same grid.
                 if let Some(tint) = ring {
-                    let hs = side + 2.0 * halo_px;
-                    let rect = [scx - hs * 0.5, scy - hs * 0.5, hs, hs];
+                    let hp = halo_px.round().max(1.0);
+                    let hs = side + 2.0 * hp;
+                    let rect = [x0 - hp, y0 - hp, hs, hs];
                     if let Some((rect, uv)) = clip_quad_to(rect, [0.0; 4], bounds) {
                         quads.push(UiQuad { rect, uv, tint });
                     }
                 }
-                let rect = [scx - side * 0.5, scy - side * 0.5, side, side];
+                let rect = [x0, y0, side, side];
                 // Solid quad (uv.z == 0); the zero uv survives the
                 // proportional clip untouched.
                 if let Some((rect, uv)) = clip_quad_to(rect, [0.0; 4], bounds) {
@@ -2419,6 +2508,9 @@ pub struct Renderer {
     /// a ring — the lift of the dots to screen space at
     /// `marker_scale == 1.0`.
     marker_halo: bool,
+    /// The per-tile ground colour the halo ink reads
+    /// ([`map_ground_colours`]); empty with the halo off.
+    map_ground: Vec<[f32; 3]>,
     /// The dots lifted out of the texture bake when `marker_scale !=
     /// 1.0` (tile position, palette color resolved to a linear tint).
     /// Refreshed with the map texture every `update_map`.
@@ -4092,6 +4184,7 @@ impl Renderer {
             map_stamps: Vec::new(),
             marker_scale: 1.0,
             marker_halo: false,
+            map_ground: Vec::new(),
             screen_dots: Vec::new(),
             map_path: None,
             map_arrows: Vec::new(),
@@ -5219,6 +5312,7 @@ impl Renderer {
         // Overhead map for the book screen, composed on the CPU through
         // the engine's map color path.
         let map_rgba = map_pixels_impl(level, overlay, self.bake_dots(), true);
+        self.refresh_map_ground(&map_rgba);
         self.refresh_screen_dots(level, overlay);
         let map_extent = wgpu::Extent3d {
             width: n as u32,
@@ -5462,9 +5556,10 @@ impl Renderer {
     /// and the blink/marching-ants patterns need it.
     pub fn update_map(&mut self, level: &LevelView, overlay: &MapOverlay) {
         let n = MAP_TILES as u32;
+        let map_rgba = map_pixels_impl(level, overlay, self.bake_dots(), true);
+        self.refresh_map_ground(&map_rgba);
         self.refresh_screen_dots(level, overlay);
         if let Some(map_tex) = &self.map_tex {
-            let map_rgba = map_pixels_impl(level, overlay, self.bake_dots(), true);
             self.queue.write_texture(
                 map_tex.as_image_copy(),
                 &map_rgba,
@@ -5487,6 +5582,26 @@ impl Renderer {
     /// map texture as always); otherwise every overlay dot is lifted
     /// out with its palette color resolved to a linear tint. Runs with
     /// every map recompose so blink phases keep their cadence.
+    fn refresh_map_ground(&mut self, map_rgba: &[u8]) {
+        self.map_ground = if self.marker_halo {
+            map_ground_colours(map_rgba)
+        } else {
+            Vec::new()
+        };
+    }
+
+    /// The ground colour under tile position (x, z), mid-grey when the
+    /// grid is absent (no level / halo off).
+    fn ground_at(&self, x: f32, z: f32) -> [f32; 3] {
+        if self.map_ground.is_empty() {
+            return [0.5; 3];
+        }
+        let n = MAP_TILES as i64;
+        let tx = (x.floor() as i64).rem_euclid(n) as usize;
+        let tz = (z.floor() as i64).rem_euclid(n) as usize;
+        self.map_ground[tz * MAP_TILES + tx]
+    }
+
     fn refresh_screen_dots(&mut self, level: &LevelView, overlay: &MapOverlay) {
         self.screen_dots = if self.bake_dots() {
             Vec::new()
@@ -5507,7 +5622,12 @@ impl Renderer {
                             1.0,
                         ],
                         ink: d.halo.map(|r| {
-                            halo_tint(&level.palette[r as usize][..3], MARKER_HALO_ALPHA[1])
+                            let c = level.palette[r as usize];
+                            let marker = [c[0], c[1], c[2]].map(|v| v as f32 / 255.0);
+                            halo_ink_tint(
+                                halo_ink(self.ground_at(d.x, d.z), marker),
+                                MARKER_HALO_ALPHA[1],
+                            )
                         }),
                     }
                 })
@@ -5789,6 +5909,7 @@ impl Renderer {
         };
         project_map_stamps(
             stamps,
+            &|st, h| halo_ink(self.ground_at(st.x, st.z), h.color),
             cx,
             cy,
             half_x,
@@ -8180,8 +8301,8 @@ mod tests {
             q[0].rect[1] + q[0].rect[3] * 0.5,
         );
         assert!(
-            (center.0 - (cx - 12.5)).abs() < 0.01 && (center.1 - cy).abs() < 0.01,
-            "wrapped image at {center:?}"
+            (center.0 - (cx - 12.5)).abs() <= 0.5 && (center.1 - cy).abs() <= 0.5,
+            "wrapped image at {center:?} (pixel-snapped: within half a pixel)"
         );
         // Radar disc cull: (+28,+28) at zoom 64 is inside the square
         // bounds (28/32 per axis) but outside the unit disc (1.24) —
@@ -8236,8 +8357,8 @@ mod tests {
         assert_eq!(q.len(), 2, "ring, dot");
         assert_eq!(
             q[0].rect,
-            [cx - 4.5, cy - 4.5, 9.0, 9.0],
-            "ring: +1 halo px a side"
+            [cx - 5.0, cy - 5.0, 10.0, 10.0],
+            "ring: the 1.5 halo px rounds to 2 whole pixels a side"
         );
         assert_eq!(q[1].rect, [cx - 3.0, cy - 3.0, 6.0, 6.0], "the dot itself");
         assert_eq!(q[0].tint, ink, "the ring wears the resolved ink");
@@ -8295,8 +8416,6 @@ mod tests {
         );
         assert_eq!(halo_color([0.0; 3]), [1.0; 3], "black → white");
         assert_eq!(halo_color([1.0; 3]), [0.0; 3], "white → black");
-        assert_eq!(halo_tint(&[255, 255, 255], 0.2), [0.0, 0.0, 0.0, 0.2]);
-        assert_eq!(halo_tint(&[20, 20, 60], 0.2), [1.0, 1.0, 1.0, 0.2]);
     }
 
     /// The stamp halo (player design 2026-09-09): four mode-2
@@ -8314,6 +8433,7 @@ mod tests {
             });
             let q = project_map_stamps(
                 &[st],
+                &|_, h| halo_color(h.color),
                 cx,
                 cy,
                 hx,
@@ -8335,8 +8455,8 @@ mod tests {
                 assert_eq!(h.uv, [0.0, 0.0, -16.0, 15.0], "mode-2 silhouette");
                 assert_eq!(
                     h.tint,
-                    [1.0, 1.0, 1.0, MARKER_HALO_ALPHA[0]],
-                    "white under a dark glyph"
+                    [1.0, 1.0, 1.0, MARKER_HALO_ALPHA[0] * WHITE_HALO_WEIGHT],
+                    "white under a dark glyph, dimmed as white rings are"
                 );
                 assert_eq!(h.rect[2..], main.rect[2..], "same size as the stamp");
                 seen.push((h.rect[0] - main.rect[0], h.rect[1] - main.rect[1]));
@@ -8350,6 +8470,7 @@ mod tests {
         }
         let q = project_map_stamps(
             &[stamp_at(50.0, 128.0)],
+            &|_, h| halo_color(h.color),
             cx,
             cy,
             hx,
@@ -8450,6 +8571,7 @@ mod tests {
         for yaw in [0.0f32, 1.0, 2.5] {
             let q0 = project_map_stamps(
                 &[base],
+                &|_, h| halo_color(h.color),
                 cx,
                 cy,
                 hx,
@@ -8464,6 +8586,7 @@ mod tests {
             );
             let q1 = project_map_stamps(
                 &[shifted],
+                &|_, h| halo_color(h.color),
                 cx,
                 cy,
                 hx,
@@ -8504,6 +8627,7 @@ mod tests {
             let yaw = i as f32 * std::f32::consts::TAU / 90.0;
             let quads = project_map_stamps(
                 &stamps,
+                &|_, h| halo_color(h.color),
                 pw * 0.5,
                 ph * 0.5,
                 pw * 0.5,
@@ -8534,6 +8658,7 @@ mod tests {
         let (pw, ph) = (382.0, 416.0);
         let quads = project_map_stamps(
             &stamps,
+            &|_, h| halo_color(h.color),
             pw * 0.5,
             ph * 0.5,
             pw * 0.5,
@@ -8559,6 +8684,7 @@ mod tests {
         let run = |scale: f32| {
             project_map_stamps(
                 &stamps,
+                &|_, h| halo_color(h.color),
                 pw * 0.5,
                 ph * 0.5,
                 pw * 0.5,
@@ -8589,6 +8715,7 @@ mod tests {
         let corner = [stamp_at(10.0 - 190.9, 128.0 - 276.0)]; // near pane top-left
         let q = project_map_stamps(
             &corner,
+            &|_, h| halo_color(h.color),
             pw * 0.5,
             ph * 0.5,
             pw * 0.5,
@@ -8961,5 +9088,99 @@ mod tests {
             (step, mult) = map(step, 1);
         }
         assert_eq!((step, mult), (0, 1.0));
+    }
+
+    /// The ground-aware ink keeps away from BOTH sides: dark on dark
+    /// takes white, light on light black, and a marker that already
+    /// stands out from its ground takes a grey between them, not an
+    /// extreme that matches one of the two.
+    #[test]
+    fn halo_ink_maximises_the_worse_of_both_distances() {
+        let dark = [0.1, 0.08, 0.05];
+        let light = [0.9, 0.92, 0.85];
+        assert_eq!(
+            halo_ink(dark, [0.2, 0.1, 0.1]),
+            [HALO_GREY_MAX; 3],
+            "dark on dark → the lightest grey, never pure white"
+        );
+        assert_eq!(
+            halo_ink(light, [0.95, 0.95, 0.6]),
+            [0.0; 3],
+            "light on light → black"
+        );
+        let g = halo_ink(dark, light)[0];
+        assert!(g > 0.0 && g < 1.0, "light on dark → a middle grey, got {g}");
+        // Symmetric case resolves deterministically to the darker
+        // side on a tie.
+        let same = halo_ink([0.5; 3], [0.5; 3])[0];
+        assert!(
+            same == 0.0 || same == HALO_GREY_MAX,
+            "mid on mid → an extreme, got {same}"
+        );
+        // White is dimmed against black at the same requested alpha.
+        assert_eq!(halo_ink_tint([0.0; 3], 0.6)[3], 0.6);
+        assert!((halo_ink_tint([1.0; 3], 0.6)[3] - 0.6 * WHITE_HALO_WEIGHT).abs() < 1e-6);
+    }
+
+    /// The ground grid averages each tile's 3×3 neighbourhood, round
+    /// the seam.
+    #[test]
+    fn map_ground_is_a_toroidal_box_average() {
+        let n = MAP_TILES;
+        let mut rgba = vec![0u8; n * n * 4];
+        // One white tile at the corner (0, 0).
+        rgba[..4].copy_from_slice(&[255, 255, 255, 255]);
+        let g = map_ground_colours(&rgba);
+        let ninth = 1.0 / 9.0;
+        assert!((g[0][0] - ninth).abs() < 1e-6);
+        assert!(
+            (g[(n - 1) * n + (n - 1)][0] - ninth).abs() < 1e-6,
+            "wraps the corner"
+        );
+        assert_eq!(g[5 * n + 5], [0.0; 3]);
+    }
+
+    /// Pixel-snapped dots: wherever a dot falls between pixels it is
+    /// the SAME whole-pixel square on the pixel grid, ring included —
+    /// never a square here and a one-pixel-off rectangle there.
+    #[test]
+    fn screen_dots_are_the_same_square_at_any_subpixel_position() {
+        let (cx, cy, hx, hy) = (200.0, 200.0, 200.0, 200.0);
+        for i in 0..40 {
+            let d = ScreenDot {
+                x: 128.0 + i as f32 * 0.037,
+                z: 128.0 + i as f32 * 0.053,
+                size: 1.0,
+                tint: [1.0; 4],
+                ink: Some([0.0, 0.0, 0.0, 0.5]),
+            };
+            // 2.7 px dots (a scaled, zoomed marker).
+            let q = project_map_dots(
+                &[d],
+                cx,
+                cy,
+                hx,
+                hy,
+                128.0,
+                128.0,
+                0.3,
+                64.0,
+                false,
+                1.0,
+                2.7,
+                1.0,
+            );
+            assert_eq!(q.len(), 2);
+            assert_eq!(
+                q[1].rect[2..],
+                [3.0, 3.0],
+                "dot side rounds to whole pixels"
+            );
+            assert_eq!(q[0].rect[2..], [5.0, 5.0], "ring: one pixel a side");
+            for r in [q[0].rect, q[1].rect] {
+                assert_eq!(r[0].fract(), 0.0, "on the pixel grid: {r:?}");
+                assert_eq!(r[1].fract(), 0.0, "on the pixel grid: {r:?}");
+            }
+        }
     }
 }
